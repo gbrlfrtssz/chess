@@ -1,21 +1,26 @@
-/* Chess Companion Web - screen share -> board reading -> chess.js -> Stockfish (WebAssembly).
- * Everything runs in the browser. Nothing is uploaded anywhere.
- * Scope: live engine lines only on a board you tick as local/authorised training (bot, demo,
- * your own analysis). Games against people get a full review after they end. */
+/* Chess Companion Web
+ * Screen share -> board reading -> chess.js (legal moves) -> Stockfish (WebAssembly) -> explanations.
+ * Everything runs in the browser; nothing is uploaded.
+ * Scope: live suggestions only when "Training board" is ticked (bot game, demo, own analysis).
+ * Games against people get a full review after they end. */
 (() => {
 "use strict";
 const $ = id => document.getElementById(id);
-const G = 28, IN = 2, N = G - 2 * IN;            // board canvas: 8 squares x 28 px, 24 px inner
-const GLYPH = {k:"\u265a",q:"\u265b",r:"\u265c",b:"\u265d",n:"\u265e",p:"\u265f"};
+const G = 28, IN = 2, N = G - 2 * IN;                     // 8 squares x 28 px, 24 px inner sample
+const GLYPH = {k: "\u265a", q: "\u265b", r: "\u265c", b: "\u265d", n: "\u265e", p: "\u265f"};
+const NAME = {p: "pawn", n: "knight", b: "bishop", r: "rook", q: "queen", k: "king"};
+const VAL = {p: 1, n: 3, b: 3, r: 5, q: 9, k: 100};
 const START = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR";
-const store = {get(k,d){try{return JSON.parse(localStorage.getItem("cc_"+k))??d}catch{return d}},
-               set(k,v){try{localStorage.setItem("cc_"+k,JSON.stringify(v))}catch{}}};
+const FILES = "abcdefgh";
+const store = {get(k, d) { try { return JSON.parse(localStorage.getItem("cc_" + k)) ?? d; } catch { return d; } },
+               set(k, v) { try { localStorage.setItem("cc_" + k, JSON.stringify(v)); } catch {} }};
+const esc = s => String(s).replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
 
-/* ---------------- vision ---------------- */
+/* ================= vision ================= */
 const work = document.createElement("canvas"); work.width = work.height = 8 * G;
 const wctx = work.getContext("2d", {willReadFrequently: true});
 
-function squareFeatures(src, reg) {      // -> 64 Float32Array(N*N) gray, board order (row 0 = top)
+function squareFeatures(src, reg) {          // 64 grey Float32Arrays in screen order (row 0 = top)
   wctx.imageSmoothingQuality = "high";
   wctx.drawImage(src, reg.x, reg.y, reg.size, reg.size, 0, 0, 8 * G, 8 * G);
   const d = wctx.getImageData(0, 0, 8 * G, 8 * G).data, out = [];
@@ -29,8 +34,9 @@ function squareFeatures(src, reg) {      // -> 64 Float32Array(N*N) gray, board 
   }
   return out;
 }
-const isLight = (r, c) => (r + c) % 2 === 0;     // top-left square is light in both orientations
-function centred(f, bg) {                          // background removed, mean removed (kills highlights)
+const isLight = (r, c) => (r + c) % 2 === 0;                // top-left square is light either way up
+const sqKey = (r, c) => isLight(r, c) ? "L" : "D";
+function centred(f, bg) {                                    // minus background and mean: highlights vanish
   const v = new Float32Array(f.length); let m = 0;
   for (let i = 0; i < f.length; i++) { v[i] = f[i] - bg[i]; m += v[i]; }
   m /= f.length; let e = 0;
@@ -40,7 +46,7 @@ function centred(f, bg) {                          // background removed, mean r
 function cosine(a, b) { let d = 0, na = 0, nb = 0;
   for (let i = 0; i < a.length; i++) { d += a[i] * b[i]; na += a[i] * a[i]; nb += b[i] * b[i]; }
   return d / (Math.sqrt(na * nb) || 1); }
-function placementGrid(placement, blackBottom) {  // -> 8x8 symbols in screen order
+function placementGrid(placement, blackBottom) {           // 8x8 symbols in screen order
   const g = placement.split("/").map(row => row.replace(/\d/g, n => ".".repeat(+n)).split(""));
   return blackBottom ? g.reverse().map(r => r.reverse()) : g;
 }
@@ -48,40 +54,206 @@ function gridToPlacement(g, blackBottom) {
   const rows = blackBottom ? g.map(r => [...r].reverse()).reverse() : g;
   return rows.map(r => r.join("").replace(/\.+/g, s => s.length)).join("/");
 }
+const occOf = placement => placementGrid(placement, false).flat().map(s => s === "." ? "0" : "1").join("");
 
+/* Templates are kept per piece AND per square colour ("Q|L", "Q|D").
+ * The start position has no light-square example of some pieces (e.g. a queen), so those
+ * are learned during the game; until then any template of that piece is used. */
 function calibrate(feats, blackBottom) {
   const g = placementGrid(START, blackBottom), bg = {L: new Float32Array(N * N), D: new Float32Array(N * N)}, cnt = {L: 0, D: 0};
   for (let r = 2; r < 6; r++) for (let c = 0; c < 8; c++) {
-    const k = isLight(r, c) ? "L" : "D", f = feats[r * 8 + c];
+    const k = sqKey(r, c), f = feats[r * 8 + c];
     for (let i = 0; i < f.length; i++) bg[k][i] += f[i]; cnt[k]++;
   }
   for (const k of "LD") for (let i = 0; i < N * N; i++) bg[k][i] /= cnt[k];
-  const tpl = {}, tn = {}; let maxEmpty = 0, minPiece = 1e9;
+  const tpl = {}, n = {}; let maxEmpty = 0, minPiece = 1e9;
   for (let r = 0; r < 8; r++) for (let c = 0; c < 8; c++) {
-    const s = g[r][c], {v, e} = centred(feats[r * 8 + c], bg[isLight(r, c) ? "L" : "D"]);
+    const s = g[r][c], {v, e} = centred(feats[r * 8 + c], bg[sqKey(r, c)]);
     if (s === ".") { maxEmpty = Math.max(maxEmpty, e); continue; }
     minPiece = Math.min(minPiece, e);
-    tpl[s] = tpl[s] || new Float32Array(N * N); tn[s] = (tn[s] || 0) + 1;
-    for (let i = 0; i < v.length; i++) tpl[s][i] += v[i];
+    const k = s + "|" + sqKey(r, c);
+    tpl[k] = tpl[k] || new Float32Array(N * N); n[k] = (n[k] || 0) + 1;
+    for (let i = 0; i < v.length; i++) tpl[k][i] += v[i];
   }
   const ok = minPiece > maxEmpty * 1.3;
   return {ok, bg, tpl, thr: (maxEmpty + minPiece) / 2, blackBottom,
-          msg: ok ? "Calibrated." : "Could not tell pieces from empty squares - is the board in the starting position and the area tight around the 64 squares?"};
+          msg: ok ? "Calibrated" : "Pieces and empty squares look too alike. Is the board in the starting position, and is the blue square tight around the 64 squares?"};
 }
-
-function readBoard(feats, cal) {
-  const grid = [], conf = [];
-  for (let r = 0; r < 8; r++) { grid.push([]); for (let c = 0; c < 8; c++) {
-    const {v, e} = centred(feats[r * 8 + c], cal.bg[isLight(r, c) ? "L" : "D"]);
-    if (e < cal.thr) { grid[r].push("."); conf.push(Math.min(1, (cal.thr - e) / cal.thr * 2 + 0.3)); continue; }
-    let best = null, b1 = -2, b2 = -2;
-    for (const s in cal.tpl) { const k = cosine(v, cal.tpl[s]); if (k > b1) { b2 = b1; b1 = k; best = s; } else if (k > b2) b2 = k; }
-    grid[r].push(best); conf.push(Math.max(0, Math.min(1, (b1 - b2) * 6 + (b1 > 0.6 ? 0.3 : 0))));
+function pieceScore(cal, v, sym, r, c) {               // similarity of a square to a piece
+  const own = cal.tpl[sym + "|" + sqKey(r, c)];
+  if (own) return cosine(v, own);
+  const other = cal.tpl[sym + "|" + (sqKey(r, c) === "L" ? "D" : "L")];
+  return other ? cosine(v, other) * 0.85 : 0;          // not seen on this colour yet: weaker evidence
+}
+function learn(cal, feats, placement) {                // after a confirmed move: update templates
+  const g = placementGrid(placement, cal.blackBottom);
+  for (let r = 0; r < 8; r++) for (let c = 0; c < 8; c++) {
+    const s = g[r][c]; if (s === ".") continue;
+    const {v} = centred(feats[r * 8 + c], cal.bg[sqKey(r, c)]), k = s + "|" + sqKey(r, c);
+    if (!cal.tpl[k]) { cal.tpl[k] = v; continue; }
+    const t = cal.tpl[k], norm = Math.sqrt(t.reduce((a, x) => a + x * x, 0)) / (Math.sqrt(v.reduce((a, x) => a + x * x, 0)) || 1);
+    for (let i = 0; i < t.length; i++) t[i] = t[i] * 0.85 + v[i] * norm * 0.15;
+  }
+}
+/* One frame -> occupancy of all 64 squares (robust) + per-square vectors for piece scoring. */
+function scan(feats, cal) {
+  const occ = [], conf = [], vec = [];
+  for (let r = 0; r < 8; r++) for (let c = 0; c < 8; c++) {
+    const {v, e} = centred(feats[r * 8 + c], cal.bg[sqKey(r, c)]);
+    vec.push(v); occ.push(e >= cal.thr ? "1" : "0");
+    conf.push(Math.min(1, Math.abs(e - cal.thr) / (cal.thr * 0.45)));
+  }
+  // occupancy in board order (a8..h1) regardless of orientation
+  const grid = []; for (let r = 0; r < 8; r++) grid.push(occ.slice(r * 8, r * 8 + 8));
+  const boardOcc = (cal.blackBottom ? grid.map(x => [...x].reverse()).reverse() : grid).flat().join("");
+  return {occ: boardOcc, conf, vec, low: conf.filter(x => x < 0.3).length};
+}
+function classify(sc, cal) {                            // full position guess (for "Use screen position")
+  const syms = "PNBRQKpnbrqk".split(""), g = [];
+  for (let r = 0; r < 8; r++) { g.push([]); for (let c = 0; c < 8; c++) {
+    const i = r * 8 + c, occupied = (cal.blackBottom ? sc.occ[63 - i] : sc.occ[i]) === "1";
+    if (!occupied) { g[r].push("."); continue; }
+    let best = "P", b = -2; for (const s of syms) { const k = pieceScore(cal, sc.vec[i], s, r, c); if (k > b) { b = k; best = s; } }
+    g[r].push(best);
   }}
-  return {grid, conf, placement: gridToPlacement(grid, cal.blackBottom), low: conf.filter(x => x < 0.35).length};
+  return gridToPlacement(g, cal.blackBottom);
+}
+/* Which legal move (or pair of moves) explains the new occupancy? Ties (promotions,
+ * captures by two different pieces) are broken by how much the changed squares look
+ * like the expected pieces. */
+function matchMoves(game, sc, cal) {
+  const before = game.fen().split(" ")[0], cands = [];
+  const score = pl => {
+    const g = placementGrid(pl, cal.blackBottom), g0 = placementGrid(before, cal.blackBottom); let s = 0;
+    for (let r = 0; r < 8; r++) for (let c = 0; c < 8; c++)
+      if (g[r][c] !== "." && g[r][c] !== g0[r][c]) s += pieceScore(cal, sc.vec[r * 8 + c], g[r][c], r, c);
+    return s;
+  };
+  for (const m of game.moves({verbose: true})) {
+    game.move(m); const pl = game.fen().split(" ")[0];
+    if (occOf(pl) === sc.occ) cands.push({moves: [m], s: score(pl) + 1000});
+    game.undo();
+  }
+  if (!cands.length) for (const m of game.moves({verbose: true})) {
+    game.move(m);
+    for (const m2 of game.moves({verbose: true})) {
+      game.move(m2); const pl = game.fen().split(" ")[0];
+      if (occOf(pl) === sc.occ) cands.push({moves: [m, m2], s: score(pl)});
+      game.undo();
+    }
+    game.undo();
+  }
+  cands.sort((a, b) => b.s - a.s);
+  return cands[0]?.moves || null;
 }
 
-/* ---------------- engine ---------------- */
+/* ================= board geometry (for explanations) ================= */
+const sqName = (r, c) => FILES[c] + (8 - r);                // r = 0 is rank 8 (chess.js board())
+const sqRC = s => [8 - +s[1], FILES.indexOf(s[0])];
+function attacks(board, r, c) {                             // squares attacked by the piece on r,c
+  const p = board[r][c]; if (!p) return [];
+  const out = [], add = (rr, cc) => { if (rr >= 0 && rr < 8 && cc >= 0 && cc < 8) out.push([rr, cc]); };
+  const ray = dirs => { for (const [dr, dc] of dirs) { let rr = r + dr, cc = c + dc;
+    while (rr >= 0 && rr < 8 && cc >= 0 && cc < 8) { out.push([rr, cc]); if (board[rr][cc]) break; rr += dr; cc += dc; } } };
+  if (p.type === "p") { const d = p.color === "w" ? -1 : 1; add(r + d, c - 1); add(r + d, c + 1); }
+  else if (p.type === "n") [[1,2],[2,1],[-1,2],[-2,1],[1,-2],[2,-1],[-1,-2],[-2,-1]].forEach(([a, b]) => add(r + a, c + b));
+  else if (p.type === "k") for (let a = -1; a <= 1; a++) for (let b = -1; b <= 1; b++) { if (a || b) add(r + a, c + b); }
+  else { const D = [[1,1],[1,-1],[-1,1],[-1,-1]], O = [[1,0],[-1,0],[0,1],[0,-1]];
+         ray(p.type === "b" ? D : p.type === "r" ? O : D.concat(O)); }
+  return out;
+}
+function attackers(board, r, c, color) {
+  const out = [];
+  for (let i = 0; i < 8; i++) for (let j = 0; j < 8; j++) {
+    const p = board[i][j]; if (!p || p.color !== color) continue;
+    if (attacks(board, i, j).some(([a, b]) => a === r && b === c)) out.push({r: i, c: j, p});
+  }
+  return out;
+}
+const opp = col => col === "w" ? "b" : "w";
+function inDanger(board, r, c) {                            // attacked and (undefended or attacked by cheaper piece)
+  const p = board[r][c]; if (!p || p.type === "k") return false;
+  const att = attackers(board, r, c, opp(p.color)); if (!att.length) return false;
+  const def = attackers(board, r, c, p.color);
+  return !def.length || att.some(a => VAL[a.p.type] < VAL[p.type]);
+}
+
+/* ================= explanations (only facts from the board and the engine line) ================= */
+function fmtScore(cpOrMate, side) {          // side-to-move score -> text from that side's view
+  if (cpOrMate.mate != null) return cpOrMate.mate > 0 ? `mate in ${cpOrMate.mate}` : `gets mated in ${-cpOrMate.mate}`;
+  return (cpOrMate.cp >= 0 ? "+" : "") + (cpOrMate.cp / 100).toFixed(2);
+}
+function explainLine(fen, line, top, rank) {
+  const c = new Chess(fen), me = c.turn(), b0 = c.board();
+  const u = line.pv[0], mv = c.move({from: u.slice(0, 2), to: u.slice(2, 4), promotion: u[4] || "q"});
+  if (!mv) return {san: u, bullets: ["(engine move not legal here)"], cont: []};
+  const b1 = c.board(), [tr, tc] = sqRC(mv.to), [fr, fc] = sqRC(mv.from), piece = NAME[mv.piece];
+  const why = [];
+  if (c.in_checkmate()) why.push(["good", "Checkmate - the game ends here."]);
+  else if (line.mate != null && line.mate > 0) why.push(["good", `Forces checkmate in ${line.mate} move${line.mate > 1 ? "s" : ""}.`]);
+  if (line.mate != null && line.mate < 0) why.push(["bad", `Every move loses here: the opponent can force mate in ${-line.mate}.`]);
+  if (mv.flags.includes("k") || mv.flags.includes("q")) why.push(["good", "Castles: the king gets safe and the rooks connect."]);
+  if (mv.promotion) why.push(["good", `Promotes the pawn to a ${NAME[mv.promotion]}.`]);
+  if (mv.captured) {
+    const defenders = attackers(b0, tr, tc, opp(me)).filter(a => !(a.r === tr && a.c === tc));
+    const gain = VAL[mv.captured] - VAL[mv.piece];
+    if (!defenders.length) why.push(["good", `Takes a free ${NAME[mv.captured]} on ${mv.to} - nothing defends it.`]);
+    else if (gain > 0) why.push(["good", `Wins material: your ${piece} takes a ${NAME[mv.captured]} worth more.`]);
+    else if (gain === 0) why.push(["", `Trades ${piece} for ${NAME[mv.captured]}.`]);
+    else why.push(["", `Gives up the ${piece} for a ${NAME[mv.captured]} - the engine sees enough in return.`]);
+  }
+  if (c.in_check() && !c.in_checkmate()) why.push(["", "Gives check, so the opponent must answer it."]);
+  // threats made by the moved piece
+  const targets = attacks(b1, tr, tc).map(([r, cc]) => ({r, c: cc, p: b1[r][cc]}))
+    .filter(t => t.p && t.p.color !== me && t.p.type !== "k" &&
+      (VAL[t.p.type] > VAL[mv.promotion || mv.piece] || !attackers(b1, t.r, t.c, t.p.color).length));
+  const kingHit = c.in_check();
+  if (targets.length + (kingHit ? 1 : 0) >= 2) why.push(["good", `Fork: hits ${kingHit ? "the king and " : ""}${targets.map(t => `the ${NAME[t.p.type]} on ${sqName(t.r, t.c)}`).join(" and ")} at once.`]);
+  else if (targets.length) why.push(["", `Attacks the ${NAME[targets[0].p.type]} on ${sqName(targets[0].r, targets[0].c)}.`]);
+  // discovered attack: a piece behind the mover now hits something
+  {
+    for (let i = 0; i < 8; i++) for (let j = 0; j < 8; j++) {
+      const p = b1[i][j]; if (!p || p.color !== me || "bqr".indexOf(p.type) < 0 || (i === tr && j === tc)) continue;
+      const before = attacks(b0, i, j).map(x => x.join()), now = attacks(b1, i, j);
+      const fresh = now.filter(x => !before.includes(x.join()) && b1[x[0]][x[1]] && b1[x[0]][x[1]].color !== me && VAL[b1[x[0]][x[1]].type] >= 5);
+      if (fresh.length) { why.push(["good", `Discovered attack: the ${NAME[p.type]} on ${sqName(i, j)} now hits the ${NAME[b1[fresh[0][0]][fresh[0][1]].type]}.`]); i = 8; break; }
+    }
+  }
+  if (inDanger(b0, fr, fc) && !inDanger(b1, tr, tc)) why.push(["", `Saves the ${piece}: it was under attack on ${mv.from}.`]);
+  // defends something that was hanging
+  for (let i = 0; i < 8; i++) for (let j = 0; j < 8; j++) {
+    const p = b0[i][j]; if (!p || p.color !== me || (i === fr && j === fc)) continue;
+    if (inDanger(b0, i, j) && !inDanger(b1, i, j)) { why.push(["", `Protects the ${NAME[p.type]} on ${sqName(i, j)}.`]); i = 8; break; }
+  }
+  const fullmove = +fen.split(" ")[5];
+  if ((mv.piece === "n" || mv.piece === "b") && (fr === 7 || fr === 0) && fullmove <= 15) why.push(["", `Develops the ${piece} towards the centre.`]);
+  if (["d4", "e4", "d5", "e5"].includes(mv.to) && mv.piece === "p") why.push(["", "Grabs space in the centre."]);
+  else if (["c4", "f4", "c5", "f5"].includes(mv.to) && mv.piece === "p" && fullmove <= 12) why.push(["", "Fights for the centre."]);
+  if ((mv.piece === "r" || mv.piece === "q") && fc !== tc && !b1.some(row => row[tc] && row[tc].type === "p"))
+    why.push(["", `Puts the ${piece} on the open ${mv.to[0]}-file.`]);
+  if (inDanger(b1, tr, tc) && !c.in_checkmate() && !(line.mate > 0)) why.push(["warn", `Note: the ${NAME[mv.promotion || mv.piece]} on ${mv.to} can be taken - the engine still likes the line that follows.`]);
+  // engine comparison
+  if (rank > 0 && top) {
+    const a = top.mate != null ? (top.mate > 0 ? 10000 : -10000) : top.cp, b = line.mate != null ? (line.mate > 0 ? 10000 : -10000) : line.cp;
+    const d = (a - b) / 100;
+    why.push(["", d >= 5 ? "Clearly weaker than the top move." : d > 0.05 ? `About ${d.toFixed(2)} pawns weaker than the top move.` : "About as good as the top move."]);
+  }
+  if (!why.length) why.push(["", "A quiet improving move: no immediate tactic, the engine prefers it after calculating the replies."]);
+  const cont = [], cc = new Chess(c.fen());
+  for (const x of line.pv.slice(1, 7)) { const m = cc.move({from: x.slice(0, 2), to: x.slice(2, 4), promotion: x[4]}); if (!m) break; cont.push(m.san); }
+  return {san: mv.san, from: mv.from, to: mv.to, bullets: why, cont};
+}
+function positionNotes(fen) {
+  const c = new Chess(fen), b = c.board(), me = c.turn(), notes = [];
+  if (c.in_check()) notes.push("You are in check.");
+  for (let i = 0; i < 8; i++) for (let j = 0; j < 8; j++) {
+    const p = b[i][j];
+    if (p && p.color === me && inDanger(b, i, j)) notes.push(`Your ${NAME[p.type]} on ${sqName(i, j)} is under attack.`);
+  }
+  return notes.slice(0, 3);
+}
+
+/* ================= engine ================= */
 class Engine {
   constructor(onInfo) {
     this.onInfo = onInfo; this.busy = false; this.next = null; this.cur = null; this.lines = [];
@@ -94,9 +266,9 @@ class Engine {
     if (s.startsWith("info") && this.cur && s.includes(" pv ")) {
       const t = s.split(" "), at = k => t.indexOf(k);
       const mpv = at("multipv") > 0 ? +t[at("multipv") + 1] : 1, sc = at("score");
+      if (t[sc + 3] === "lowerbound" || t[sc + 3] === "upperbound") return;
       const kind = t[sc + 1], val = +t[sc + 2], depth = +t[at("depth") + 1];
-      this.lines[mpv - 1] = {depth, cp: kind === "cp" ? val : null, mate: kind === "mate" ? val : null,
-                             pv: t.slice(at("pv") + 1)};
+      this.lines[mpv - 1] = {depth, cp: kind === "cp" ? val : null, mate: kind === "mate" ? val : null, pv: t.slice(at("pv") + 1)};
       this.onInfo && this.onInfo(this.cur, this.lines.filter(Boolean));
     } else if (s.startsWith("bestmove")) {
       const done = this.cur; this.cur = null; this.busy = false;
@@ -104,8 +276,8 @@ class Engine {
       this.start();
     }
   }
-  analyse(fen, opt, cb) {                 // replaces any queued request; stops an outdated search
-    this.next = {fen, ms: opt.ms || 1000, multipv: opt.multipv || 1, depth: opt.depth, cb, live: !!opt.live, keep: !!opt.keep};
+  analyse(fen, opt, cb) {
+    this.next = {fen, ms: opt.ms || 1000, multipv: opt.multipv || 1, cb, live: !!opt.live, keep: !!opt.keep};
     if (this.busy) { if (this.cur) this.cur.stopped = !this.cur.keep; this.post("stop"); } else this.start();
   }
   analyseKeep(fen, opt) { return new Promise(res => this.analyse(fen, {...opt, keep: true}, (l, b) => res({lines: l, best: b}))); }
@@ -114,12 +286,12 @@ class Engine {
     this.cur = this.next; this.next = null; this.busy = true; this.lines = [];
     this.post("setoption name MultiPV value " + this.cur.multipv);
     this.post("position fen " + this.cur.fen);
-    this.post(this.cur.depth ? "go depth " + this.cur.depth : "go movetime " + this.cur.ms);
+    this.post("go movetime " + this.cur.ms);
   }
   stop() { this.next = null; if (this.busy) { if (this.cur) this.cur.stopped = true; this.post("stop"); } }
 }
 
-/* ---------------- review maths (same formulas as the desktop app) ---------------- */
+/* ================= review maths (same formulas as the desktop app) ================= */
 const winPct = cp => 50 + 50 * (2 / (1 + Math.exp(-0.00368208 * cp)) - 1);
 const capped = (cp, mate) => mate != null ? (mate > 0 ? 1000 : -1000) : Math.max(-1000, Math.min(1000, cp || 0));
 const moveAcc = d => Math.max(0, Math.min(100, 103.1668 * Math.exp(-0.04354 * Math.max(0, d)) - 3.1669));
@@ -129,7 +301,8 @@ function whitePov(line, fen) { if (!line) return {cp: 0, mate: null};
 function terminalEval(ch) { if (ch.in_checkmate()) return {cp: ch.turn() === "w" ? -1000 : 1000, mate: null};
   if (ch.in_draw() || ch.in_stalemate()) return {cp: 0, mate: null}; return null; }
 function reviewFromEvals(sans, ucis, fens, evals, bests) {
-  const moves = [], side = {w: {acc: [], loss: [], c: {inaccuracy: 0, mistake: 0, blunder: 0}}, b: {acc: [], loss: [], c: {inaccuracy: 0, mistake: 0, blunder: 0}}};
+  const mk = () => ({acc: [], loss: [], c: {inaccuracy: 0, mistake: 0, blunder: 0}});
+  const moves = [], side = {w: mk(), b: mk()};
   for (let i = 1; i < evals.length; i++) {
     const mover = fens[i - 1].split(" ")[1], s = mover === "w" ? 1 : -1;
     const bc = capped(evals[i - 1].cp, evals[i - 1].mate) * s, ac = capped(evals[i].cp, evals[i].mate) * s;
@@ -138,7 +311,7 @@ function reviewFromEvals(sans, ucis, fens, evals, bests) {
     const hadMate = evals[i - 1].mate != null && (evals[i - 1].mate > 0) === (mover === "w");
     const keeps = evals[i].mate != null && (evals[i].mate > 0) === (mover === "w");
     if (hadMate && !keeps && ac < 1000 && ["best", "good", "inaccuracy"].includes(label)) label = "mistake";
-    const a = moveAcc(drop); side[mover].acc.push(a); side[mover].loss.push(loss);
+    side[mover].acc.push(moveAcc(drop)); side[mover].loss.push(loss);
     if (side[mover].c[label] != null) side[mover].c[label]++;
     moves.push({ply: i, san: sans[i - 1], label, loss, mover});
   }
@@ -147,35 +320,39 @@ function reviewFromEvals(sans, ucis, fens, evals, bests) {
   return {moves, side};
 }
 
-/* ---------------- app state ---------------- */
+/* ================= state ================= */
 const S = {stream: null, video: document.createElement("video"), frame: document.createElement("canvas"),
   region: store.get("region", null), cal: null, game: new Chess(), blackBottom: store.get("blackBottom", false),
-  last: null, same: 0, stablePl: null, tracking: false, training: false, finished: false, lines: [],
-  bestUci: null, timer: null, reviewing: false};
+  lastOcc: null, same: 0, stableOcc: null, tracking: false, training: false, finished: false, lines: [],
+  timer: null, step: 1, tab: "why", lastScan: null, mismatch: 0};
 S.video.muted = true; S.video.playsInline = true;
 const fctx = S.frame.getContext("2d", {willReadFrequently: true});
-const engine = new Engine((req, lines) => { if (req.live) { S.lines = lines; renderLines(); } });
-if (engine.err) setStatus("Engine could not start in this browser: " + engine.err.message, true);
+const engine = new Engine((req, lines) => { if (req.live) { S.lines = lines; renderEngine(); } });
 
-function setStatus(t, bad) { const el = $("status"); el.textContent = t; el.className = bad ? "bad" : ""; }
+function setStatus(t, kind) { const el = $("status"); el.textContent = t; el.dataset.kind = kind || ""; }
+function setStep(n) { S.step = n; document.querySelectorAll(".step").forEach(e => e.classList.toggle("on", +e.dataset.step <= n)); renderPills(); }
+function renderPills() {
+  $("pillShare").dataset.on = !!S.stream; $("pillCal").dataset.on = !!S.cal; $("pillTrack").dataset.on = S.tracking && !S.finished;
+  $("pillEngine").dataset.on = S.training;
+}
 
-/* ---------------- capture ---------------- */
+/* ================= capture ================= */
 async function share() {
-  if (!navigator.mediaDevices?.getDisplayMedia) { setStatus("This browser cannot share the screen. Use Chrome, Edge or Firefox on a computer.", true); return; }
-  try {
-    S.stream = await navigator.mediaDevices.getDisplayMedia({video: {frameRate: 10, cursor: "never"}, audio: false});
-  } catch (e) { setStatus("Screen sharing was cancelled or blocked (" + e.name + ").", true); return; }
+  if (!navigator.mediaDevices?.getDisplayMedia) { setStatus("This browser can't share the screen. Use Chrome, Edge or Firefox on a computer.", "bad"); return; }
+  try { S.stream = await navigator.mediaDevices.getDisplayMedia({video: {frameRate: 10, cursor: "never"}, audio: false}); }
+  catch (e) { setStatus("Screen sharing was cancelled (" + e.name + ").", "bad"); return; }
   S.video.srcObject = S.stream; await S.video.play();
   S.stream.getVideoTracks()[0].addEventListener("ended", stopShare);
-  $("btnShare").textContent = "Stop sharing";
-  setStatus(S.region ? "Sharing. Board area remembered - calibrate on the starting position." : "Sharing. Drag a square around the board on the preview.");
-  clearInterval(S.timer); S.timer = setInterval(tick, 250);
+  $("btnShare").textContent = "Stop sharing"; $("previewWrap").classList.add("live");
+  setStep(2);
+  setStatus(S.region ? "Board area remembered. Set up the starting position and press Calibrate." : "Drag a square around the board in the preview.");
+  clearInterval(S.timer); S.timer = setInterval(() => tick(), 250); renderPills();
 }
 function stopShare() {
   S.stream?.getTracks().forEach(t => t.stop()); S.stream = null; clearInterval(S.timer);
-  $("btnShare").textContent = "Share screen"; setStatus("Not sharing.");
+  $("btnShare").textContent = "Share screen"; $("previewWrap").classList.remove("live"); setStatus("Not sharing."); renderPills();
 }
-function grabFrame(src) {             // src: video (real) or canvas (tests)
+function grabFrame(src) {
   const w = src.videoWidth || src.width, h = src.videoHeight || src.height;
   if (!w || !h) return false;
   if (S.frame.width !== w || S.frame.height !== h) { S.frame.width = w; S.frame.height = h; }
@@ -183,171 +360,211 @@ function grabFrame(src) {             // src: video (real) or canvas (tests)
 }
 function tick(src) {
   if (!grabFrame(src instanceof HTMLCanvasElement ? src : S.video)) return;
-  drawPreview();
-  if (!S.region || !S.cal || !S.tracking || S.finished) return;
-  const rd = readBoard(squareFeatures(S.frame, S.region), S.cal);
-  S.reading = rd; drawPreview();
-  if (rd.low) { S.same = 0; $("recog").textContent = rd.low + " unclear square(s) - waiting"; return; }
-  if (rd.placement === S.last) S.same++; else { S.last = rd.placement; S.same = 1; }
-  $("recog").textContent = "Reading OK" + (S.same < 3 ? " (confirming…)" : "");
-  if (S.same === 3 && rd.placement !== S.stablePl) { S.stablePl = rd.placement; observe(rd.placement); }
+  if (!S.region || !S.cal) { drawPreview(); return; }
+  const feats = squareFeatures(S.frame, S.region), sc = scan(feats, S.cal);
+  S.lastScan = sc; S.lastFeats = feats; drawPreview();
+  if (!S.tracking || S.finished) return;
+  if (sc.low) { S.same = 0; $("recog").textContent = `${sc.low} square${sc.low > 1 ? "s" : ""} unclear (animation or something covering the board)`; return; }
+  if (sc.occ === S.lastOcc) S.same++; else { S.lastOcc = sc.occ; S.same = 1; }
+  $("recog").textContent = S.same < 3 ? "Reading…" : "Board read OK";
+  if (S.same >= 3 && sc.occ !== S.stableOcc) observe(sc);
 }
 
-/* ---------------- moves ---------------- */
+/* ================= moves ================= */
 const pl = () => S.game.fen().split(" ")[0];
-function findMoves(target) {
-  for (const m of S.game.moves({verbose: true})) {
-    S.game.move(m); const hit = pl() === target; S.game.undo(); if (hit) return [m];
+function observe(sc) {
+  if (sc.occ === occOf(pl())) { S.stableOcc = sc.occ; S.mismatch = 0; return; }
+  const ms = matchMoves(S.game, sc, S.cal);
+  if (!ms) {
+    if (sc.occ === occOf(START) && S.game.history().length) { newGame(); setStatus("Pieces back on the starting squares: new game started."); S.stableOcc = sc.occ; return; }
+    if (++S.mismatch === 1) setStatus("This change isn't a legal move from the current position. Undo, or use 'Read position from screen'.", "bad");
+    return;
   }
-  for (const m of S.game.moves({verbose: true})) {       // both sides moved between readings
-    S.game.move(m);
-    for (const m2 of S.game.moves({verbose: true})) { S.game.move(m2); const hit = pl() === target; S.game.undo(); if (hit) { S.game.undo(); return [m, m2]; } }
-    S.game.undo();
-  }
-  return null;
-}
-function observe(placement) {
-  if (placement === pl()) return;
-  const ms = findMoves(placement);
-  if (!ms) { setStatus("The board changed in a way no legal move explains. If the position was set up by hand, press 'Use screen position'.", true); return; }
+  S.stableOcc = sc.occ; S.mismatch = 0;
   for (const m of ms) S.game.move(m);
-  S.lastMove = ms[ms.length - 1]; S.bestUci = null; S.lines = [];
-  setStatus("Move: " + ms.map(m => m.san).join(", ") + (S.game.game_over() ? " - game over" : ""));
+  learn(S.cal, S.lastFeats, pl());
+  S.lastMove = ms[ms.length - 1]; S.lines = [];
+  setStatus("Played " + ms.map(m => m.san).join(", ") + (S.game.game_over() ? " - game over" : ""), "ok");
   saveCurrent(); renderAll(); analyseLive();
 }
 function analyseLive() {
-  renderLines();
-  if (!S.training || S.finished || S.game.game_over()) { engine.stop(); return; }
+  if (!S.training || S.finished || S.game.game_over()) { engine.stop(); S.lines = []; renderEngine(); return; }
+  S.lines = []; renderEngine();
   engine.analyse(S.game.fen(), {ms: +$("think").value * 1000, multipv: +$("mpv").value, live: true}, null);
 }
 
-/* ---------------- rendering ---------------- */
+/* ================= rendering ================= */
 function drawPreview() {
   const pc = $("preview"), ctx = pc.getContext("2d");
   if (!S.frame.width) return;
-  const sc = Math.min(pc.clientWidth / S.frame.width, 1);
+  const sc = Math.min(pc.clientWidth / S.frame.width, 1) || 1;
   pc.width = Math.round(S.frame.width * sc); pc.height = Math.round(S.frame.height * sc); S.scale = sc;
   ctx.drawImage(S.frame, 0, 0, pc.width, pc.height);
   const r = S.drag || S.region; if (!r) return;
   const x = r.x * sc, y = r.y * sc, s = r.size * sc, q = s / 8;
-  ctx.lineWidth = 2; ctx.strokeStyle = "#3b82f6"; ctx.strokeRect(x, y, s, s);
-  if (S.reading && $("debug").checked) S.reading.conf.forEach((c, i) => {
-    ctx.fillStyle = c < 0.35 ? "rgba(239,68,68,.45)" : "rgba(34,197,94,.18)";
-    ctx.fillRect(x + (i % 8) * q, y + Math.floor(i / 8) * q, q, q);
+  ctx.fillStyle = "rgba(0,0,0,.35)";
+  ctx.fillRect(0, 0, pc.width, y); ctx.fillRect(0, y + s, pc.width, pc.height); ctx.fillRect(0, y, x, s); ctx.fillRect(x + s, y, pc.width, s);
+  ctx.lineWidth = 2; ctx.strokeStyle = "#5b8cff"; ctx.strokeRect(x, y, s, s);
+  ctx.strokeStyle = "rgba(91,140,255,.35)"; ctx.lineWidth = 1;
+  for (let i = 1; i < 8; i++) { ctx.beginPath(); ctx.moveTo(x + i * q, y); ctx.lineTo(x + i * q, y + s); ctx.moveTo(x, y + i * q); ctx.lineTo(x + s, y + i * q); ctx.stroke(); }
+  if (S.lastScan && $("debug").checked) S.lastScan.conf.forEach((c, i) => {
+    if (c < 0.3) { ctx.fillStyle = "rgba(255,90,90,.5)"; ctx.fillRect(x + (i % 8) * q, y + Math.floor(i / 8) * q, q, q); }
   });
 }
+const ARROW_COL = ["#5b8cff", "#34d399", "#fbbf24"];
 function renderBoard() {
-  const g = placementGrid(pl(), S.blackBottom), el = $("board"), lm = S.lastMove;
-  const best = S.training && S.bestUci ? [S.bestUci.slice(0, 2), S.bestUci.slice(2, 4)] : [];
-  let h = "";
+  const g = placementGrid(pl(), S.blackBottom), lm = S.lastMove; let h = "";
   for (let r = 0; r < 8; r++) for (let c = 0; c < 8; c++) {
-    const file = "abcdefgh"[S.blackBottom ? 7 - c : c], rank = S.blackBottom ? r + 1 : 8 - r, sq = file + rank, p = g[r][c];
-    const cls = ["sq", isLight(r, c) ? "l" : "d", lm && (lm.from === sq || lm.to === sq) ? "lm" : "", best.includes(sq) ? "bm" : ""].join(" ");
-    h += `<div class="${cls}">${p === "." ? "" : `<span class="${p === p.toUpperCase() ? "w" : "b"}">${GLYPH[p.toLowerCase()]}</span>`}</div>`;
+    const file = FILES[S.blackBottom ? 7 - c : c], rank = S.blackBottom ? r + 1 : 8 - r, sq = file + rank, p = g[r][c];
+    const cls = ["sq", isLight(r, c) ? "l" : "d", lm && (lm.from === sq || lm.to === sq) ? "lm" : ""].join(" ");
+    h += `<div class="${cls}">` + (c === 0 ? `<i class="rk">${rank}</i>` : "") + (r === 7 ? `<i class="fl">${file}</i>` : "") +
+      (p === "." ? "" : `<span class="pc ${p === p.toUpperCase() ? "w" : "b"}">${GLYPH[p.toLowerCase()]}</span>`) + "</div>";
   }
-  el.innerHTML = h;
+  $("board").innerHTML = h; renderArrows();
 }
-function fmt(l) { return l.mate != null ? (l.mate > 0 ? "#" : "#-") + Math.abs(l.mate) : (l.cp / 100 >= 0 ? "+" : "") + (l.cp / 100).toFixed(2); }
-function pvSan(fen, pv, n) { const c = new Chess(fen), out = [];
-  for (const u of pv.slice(0, n)) { const m = c.move({from: u.slice(0, 2), to: u.slice(2, 4), promotion: u[4]}); if (!m) break; out.push(m.san); }
-  return out; }
-function renderLines() {
-  const el = $("lines");
-  if (!S.training) { el.innerHTML = `<p class="muted">Live engine lines are off. Tick “Training board” only for a bot game, the demo or your own analysis. Games against people: press “End game &amp; review” when they finish.</p>`; S.bestUci = null; return; }
-  if (S.game.game_over()) { el.innerHTML = `<p class="muted">Game over.</p>`; return; }
-  if (!S.lines.length) { el.innerHTML = `<p class="muted">Thinking…</p>`; return; }
-  const fen = S.game.fen(), wp = l => whitePov(l, fen);
-  S.bestUci = S.lines[0].pv[0]; renderBoard();
-  el.innerHTML = S.lines.map((l, i) => `<div class="line"><b>${fmt(wp(l))}</b> <span>${pvSan(fen, l.pv, 8).join(" ")}</span></div>`).join("")
-    + `<p class="muted">depth ${S.lines[0].depth} · scores from White's side</p>`;
+function sqXY(s) { const f = FILES.indexOf(s[0]), r = +s[1] - 1; return S.blackBottom ? [7 - f + .5, r + .5] : [f + .5, 7 - r + .5]; }
+function renderArrows() {
+  const svg = $("arrows");
+  if (!S.training || !S.lines.length) { svg.innerHTML = ""; return; }
+  let h = ""; const seen = new Set();
+  S.lines.slice(0, 3).forEach((l, i) => {
+    const u = l.pv[0]; if (!u || seen.has(u.slice(0, 4))) return; seen.add(u.slice(0, 4));
+    const [x1, y1] = sqXY(u.slice(0, 2)), [x2, y2] = sqXY(u.slice(2, 4)), len = Math.hypot(x2 - x1, y2 - y1);
+    const ex = x2 - (x2 - x1) / len * .32, ey = y2 - (y2 - y1) / len * .32, w = [.2, .14, .12][i];
+    h += `<g opacity="${[.92, .8, .75][i]}"><line x1="${x1}" y1="${y1}" x2="${ex}" y2="${ey}" stroke="${ARROW_COL[i]}" stroke-width="${w}" stroke-linecap="round"/>` +
+      `<polygon points="${arrowHead(x1, y1, x2, y2, w)}" fill="${ARROW_COL[i]}"/>` +
+      `<circle cx="${x1}" cy="${y1}" r=".16" fill="${ARROW_COL[i]}"/><text x="${x1}" y="${y1 + .06}" text-anchor="middle" font-size=".2" font-weight="700" fill="#0b0d12">${i + 1}</text></g>`;
+  });
+  svg.innerHTML = h;
+}
+function arrowHead(x1, y1, x2, y2, w) {
+  const a = Math.atan2(y2 - y1, x2 - x1), L = .38, W = w * 1.9;
+  const bx = x2 - Math.cos(a) * L, by = y2 - Math.sin(a) * L;
+  return [[x2, y2], [bx + Math.sin(a) * W, by - Math.cos(a) * W], [bx - Math.sin(a) * W, by + Math.cos(a) * W]].map(p => p.join(",")).join(" ");
+}
+function renderEvalBar() {
+  const bar = $("evalFill"), txt = $("evalTxt");
+  if (!S.training || !S.lines.length) { bar.style.height = "50%"; txt.textContent = ""; $("evalbar").classList.add("idle"); return; }
+  $("evalbar").classList.remove("idle");
+  const w = whitePov(S.lines[0], S.game.fen()), cp = capped(w.cp, w.mate), pct = winPct(cp);
+  const white = S.blackBottom ? 100 - pct : pct;
+  bar.style.height = white + "%"; bar.dataset.side = S.blackBottom ? "b" : "w";
+  txt.textContent = w.mate != null ? "M" + Math.abs(w.mate) : (Math.abs(w.cp) / 100).toFixed(1);
+}
+function renderEngine() {
+  renderArrows(); renderEvalBar();
+  const el = $("why");
+  if (!S.training) {
+    el.innerHTML = `<div class="empty"><div class="big">♞</div><p><b>Suggestions are off.</b></p>
+      <p class="muted">Turn on <b>Training board</b> above for a game against a bot, the demo or your own analysis.
+      Playing a person online? Play normally and press <b>End game &amp; review</b> afterwards.</p></div>`; return;
+  }
+  if (S.game.game_over()) { el.innerHTML = `<div class="empty"><p><b>Game over.</b></p><p class="muted">Press “End game &amp; review” to see every move rated.</p></div>`; return; }
+  if (!S.lines.length) { el.innerHTML = `<div class="empty"><div class="spin"></div><p class="muted">Stockfish is thinking…</p></div>`; return; }
+  const fen = S.game.fen(), top = S.lines[0], who = S.game.turn() === "w" ? "White" : "Black";
+  const notes = positionNotes(fen);
+  el.innerHTML = `<p class="muted small">${who} to move · depth ${top.depth}</p>` +
+    (notes.length ? `<div class="note">${notes.map(esc).join("<br>")}</div>` : "") +
+    S.lines.slice(0, 3).map((l, i) => {
+      const x = explainLine(fen, l, top, i);
+      return `<article class="card" style="--c:${ARROW_COL[i]}"><header><span class="rank">${i + 1}</span><b class="san">${esc(x.san)}</b>
+        <span class="score">${esc(fmtScore(l))}</span></header><ul>${x.bullets.map(([k, t]) => `<li class="${k}">${esc(t)}</li>`).join("")}</ul>
+        ${x.cont.length ? `<p class="cont"><span class="muted">Then</span> ${esc(x.cont.join(" "))}</p>` : ""}</article>`;
+    }).join("") + `<p class="muted small">Scores are from ${who}'s side: + is good for ${who}.</p>`;
 }
 function renderMoves() {
   const h = S.game.history(); let t = "";
-  for (let i = 0; i < h.length; i += 2) t += `<span>${i / 2 + 1}. ${h[i]} ${h[i + 1] || ""}</span> `;
-  $("moves").innerHTML = t || `<span class="muted">No moves yet.</span>`;
+  for (let i = 0; i < h.length; i += 2)
+    t += `<span class="mv"><i>${i / 2 + 1}.</i>${esc(h[i])}${h[i + 1] ? " " + esc(h[i + 1]) : ""}</span>`;
+  $("moves").innerHTML = t || `<span class="muted">Moves appear here as you play.</span>`;
+  $("moves").scrollLeft = 1e9;
   $("fen").value = S.game.fen();
+  $("turnTxt").textContent = S.game.game_over() ? "Game over" : (S.game.turn() === "w" ? "White" : "Black") + " to move";
 }
-function renderAll() { renderBoard(); renderMoves(); renderLines(); renderSaved(); }
+function renderAll() { renderBoard(); renderMoves(); renderEngine(); renderSaved(); renderPills(); }
+function showTab(t) { S.tab = t; document.querySelectorAll("[data-tab]").forEach(b => b.classList.toggle("on", b.dataset.tab === t));
+  document.querySelectorAll(".panel").forEach(p => p.hidden = p.id !== "panel-" + t); }
 
-/* ---------------- game controls ---------------- */
+/* ================= game controls ================= */
 function newGame() {
-  S.game = new Chess(); S.finished = false; S.lastMove = null; S.bestUci = null; S.lines = [];
-  S.stablePl = START; S.training = false; $("training").checked = false; S.gameId = Date.now();
-  S.tracking = true; engine.stop(); $("review").innerHTML = "";
-  setStatus(S.cal ? "New game - tracking moves." : "New game. Calibrate first so moves can be read.");
-  renderAll();
+  S.game = new Chess(); S.finished = false; S.lastMove = null; S.lines = [];
+  S.stableOcc = occOf(START); S.gameId = Date.now(); S.tracking = true; S.mismatch = 0;
+  engine.stop(); $("review").innerHTML = ""; setStep(3);
+  setStatus(S.cal ? "New game - make your moves on the board." : "New game. Calibrate first so moves can be read.");
+  renderAll(); analyseLive();
 }
-function useScreenPosition() {
-  if (!S.reading || S.reading.low) { setStatus("No clear reading of the screen yet.", true); return; }
-  const turn = $("turn").value, fen = `${S.reading.placement} ${turn} - - 0 1`;
-  const c = new Chess(); if (!c.load(fen)) { setStatus("That position is not legal (" + fen + ").", true); return; }
-  S.game = c; S.finished = false; S.stablePl = S.reading.placement; S.tracking = true; S.lastMove = null;
-  setStatus("Position taken from the screen (" + (turn === "w" ? "White" : "Black") + " to move; castling and en passant unknown, set to none).");
+function readScreenPosition() {
+  if (!S.lastScan || S.lastScan.low) { setStatus("No clear view of the board yet.", "bad"); return; }
+  const placement = classify(S.lastScan, S.cal), turn = $("turn").value, fen = `${placement} ${turn} - - 0 1`;
+  const c = new Chess(); if (!c.load(fen)) { setStatus("That doesn't look like a legal position. Try again or load a FEN.", "bad"); return; }
+  S.game = c; S.finished = false; S.stableOcc = S.lastScan.occ; S.tracking = true; S.lastMove = null; S.mismatch = 0;
+  setStatus("Position read from the screen. Castling and en passant are unknown, so they are switched off.");
   renderAll(); analyseLive();
 }
 function loadFen() {
-  const c = new Chess(); if (!c.load($("fen").value.trim())) { setStatus("Invalid FEN.", true); return; }
-  S.game = c; S.finished = false; S.stablePl = pl(); S.lastMove = null; renderAll(); analyseLive();
+  const c = new Chess(); if (!c.load($("fen").value.trim())) { setStatus("That FEN is not valid.", "bad"); return; }
+  S.game = c; S.finished = false; S.stableOcc = occOf(pl()); S.lastMove = null; S.tracking = true; renderAll(); analyseLive();
 }
-function undo() { if (S.game.undo()) { S.stablePl = pl(); S.lastMove = null; renderAll(); analyseLive(); } }
+function undo() { if (S.game.undo()) { S.stableOcc = occOf(pl()); S.lastMove = null; S.mismatch = 0; renderAll(); analyseLive(); } }
 function calibrateNow() {
-  if (!S.region || !S.frame.width) { setStatus("Share the screen and select the board first.", true); return; }
+  if (!S.region || !S.frame.width) { setStatus("Share the screen and select the board first.", "bad"); return; }
   S.cal = calibrate(squareFeatures(S.frame, S.region), S.blackBottom);
-  setStatus(S.cal.msg, !S.cal.ok); if (!S.cal.ok) S.cal = null; else newGame();
+  if (!S.cal.ok) { setStatus(S.cal.msg, "bad"); S.cal = null; renderPills(); return; }
+  setStatus("Calibrated. Play your moves - they're read automatically.", "ok"); newGame();
 }
 
-/* ---------------- review & saved games ---------------- */
+/* ================= review & saved games ================= */
 async function endAndReview() {
-  if (!S.game.history().length) { setStatus("No moves to review.", true); return; }
-  S.finished = true; S.training = false; $("training").checked = false; engine.stop(); renderLines();
+  if (!S.game.history().length) { setStatus("No moves to review yet.", "bad"); return; }
+  S.finished = true; S.training = false; $("training").checked = false; engine.stop(); renderAll(); showTab("review");
   const hist = S.game.history({verbose: true}), c = new Chess();
   c.load(S.game.header().FEN || new Chess().fen());
   const fens = [c.fen()], sans = [], ucis = [];
   for (const m of hist) { c.move(m); fens.push(c.fen()); sans.push(m.san); ucis.push(m.from + m.to + (m.promotion || "")); }
   const evals = [], bests = [], ms = +$("reviewMs").value;
-  $("review").innerHTML = `<p class="muted">Reviewing <span id="rp">0</span>/${fens.length}…</p>`;
+  $("review").innerHTML = `<div class="empty"><div class="prog"><div id="rpBar"></div></div><p class="muted">Reviewing <span id="rp">0</span> of ${fens.length} positions…</p></div>`;
   for (let i = 0; i < fens.length; i++) {
     const ch = new Chess(fens[i]), t = terminalEval(ch);
     if (t) { evals.push(t); bests.push(null); }
     else { const r = await engine.analyseKeep(fens[i], {ms, multipv: 1}); evals.push(whitePov(r.lines[0], fens[i])); bests.push(r.best); }
-    const rp = $("rp"); if (rp) rp.textContent = i + 1;
+    const rp = $("rp"); if (rp) { rp.textContent = i + 1; $("rpBar").style.width = (100 * (i + 1) / fens.length) + "%"; }
   }
   const rv = reviewFromEvals(sans, ucis, fens, evals, bests);
-  rv.bestSan = bests.map((b, i) => b ? pvSan(fens[i], [b], 1)[0] : null);
-  S.lastReview = rv; showReview(rv); saveCurrent(rv);
+  rv.bestSan = bests.map((b, i) => { if (!b) return null; const x = new Chess(fens[i]).move({from: b.slice(0, 2), to: b.slice(2, 4), promotion: b[4]}); return x ? x.san : null; });
+  S.lastReview = rv; showReview(rv); saveCurrent(rv); renderPills();
 }
 function showReview(rv) {
-  const side = (n, s) => s.accuracy == null ? "" : `<div><b>${n}</b>: accuracy ${s.accuracy.toFixed(1)}% · avg loss ${s.acpl.toFixed(0)} cp · ${s.c.inaccuracy} inaccuracies, ${s.c.mistake} mistakes, ${s.c.blunder} blunders</div>`;
+  const side = (n, s) => s.accuracy == null ? "" : `<div class="acc"><div><b>${n}</b><span class="muted"> · avg loss ${s.acpl.toFixed(0)} cp</span></div>
+    <div class="accnum">${s.accuracy.toFixed(0)}<small>%</small></div><div class="chips"><span class="ina">${s.c.inaccuracy} ?!</span><span class="mis">${s.c.mistake} ?</span><span class="blu">${s.c.blunder} ??</span></div></div>`;
   const sym = {inaccuracy: "?!", mistake: "?", blunder: "??"};
-  $("review").innerHTML = side("White", rv.side.w) + side("Black", rv.side.b) + "<ol class='rv'>" +
-    rv.moves.map(m => `<li class="${m.label}">${m.mover === "w" ? Math.ceil(m.ply / 2) + "." : Math.ceil(m.ply / 2) + "…"} ${m.san}${sym[m.label] || ""}` +
-      (sym[m.label] ? ` <span class="muted">best was ${rv.bestSan[m.ply - 1] || "?"} (−${m.loss} cp)</span>` : "") + "</li>").join("") + "</ol>";
+  $("review").innerHTML = `<div class="accs">${side("White", rv.side.w)}${side("Black", rv.side.b)}</div><ol class="rv">` +
+    rv.moves.map(m => `<li class="${m.label}"><span class="num">${Math.ceil(m.ply / 2)}${m.mover === "w" ? "." : "…"}</span> <b>${esc(m.san)}${sym[m.label] || ""}</b>` +
+      (sym[m.label] ? ` <span class="muted">best ${esc(rv.bestSan[m.ply - 1] || "?")} · −${m.loss} cp</span>` : "") + "</li>").join("") + "</ol>";
 }
-function pgn() { return S.game.pgn(); }
 function saveCurrent(rv) {
   if (!S.game.history().length) return;
   const games = store.get("games", []), id = S.gameId || (S.gameId = Date.now());
-  const g = {id, date: new Date(id).toLocaleString(), pgn: pgn(), moves: S.game.history().length,
+  const g = {id, date: new Date(id).toLocaleString(), pgn: S.game.pgn(), moves: S.game.history().length,
              review: rv ? {w: rv.side.w.accuracy, b: rv.side.b.accuracy} : games.find(x => x.id === id)?.review || null};
   store.set("games", [g, ...games.filter(x => x.id !== id)].slice(0, 100)); renderSaved();
 }
 function renderSaved() {
   const games = store.get("games", []);
-  $("saved").innerHTML = games.length ? games.map(g => `<li><span>${g.date} · ${Math.ceil(g.moves / 2)} moves${g.review ? ` · acc W ${g.review.w?.toFixed(0) ?? "-"}% / B ${g.review.b?.toFixed(0) ?? "-"}%` : ""}</span>
-    <button data-copy="${g.id}">Copy PGN</button><button data-load="${g.id}">Open</button><button data-del="${g.id}">Delete</button></li>`).join("")
-    : `<li class="muted">Games you play are saved here automatically (in this browser only).</li>`;
+  $("saved").innerHTML = games.length ? games.map(g => `<li><div><b>${esc(g.date)}</b><span class="muted"> · ${Math.ceil(g.moves / 2)} moves${g.review ? ` · W ${g.review.w?.toFixed(0) ?? "-"}% / B ${g.review.b?.toFixed(0) ?? "-"}%` : ""}</span></div>
+    <div class="row"><button class="ghost" data-load="${g.id}">Open</button><button class="ghost" data-copy="${g.id}">Copy PGN</button><button class="ghost" data-del="${g.id}">Delete</button></div></li>`).join("")
+    : `<li class="muted">Games are saved here automatically, in this browser only.</li>`;
 }
 $("saved").addEventListener("click", async e => {
   const b = e.target.closest("button"); if (!b) return;
   const games = store.get("games", []), g = games.find(x => x.id === +(b.dataset.copy || b.dataset.load || b.dataset.del));
   if (!g) return;
-  if (b.dataset.copy) { try { await navigator.clipboard.writeText(g.pgn); setStatus("PGN copied."); } catch { setStatus("Copy blocked by the browser.", true); } }
+  if (b.dataset.copy) { try { await navigator.clipboard.writeText(g.pgn); setStatus("PGN copied.", "ok"); } catch { setStatus("The browser blocked copying.", "bad"); } }
   if (b.dataset.del) { store.set("games", games.filter(x => x.id !== g.id)); renderSaved(); }
   if (b.dataset.load) { const c = new Chess(); c.load_pgn(g.pgn); S.game = c; S.gameId = g.id; S.finished = true; S.tracking = false; S.training = false; $("training").checked = false;
-    S.stablePl = pl(); S.lastMove = null; $("review").innerHTML = ""; setStatus("Opened a saved game - press “End game & review” to review it."); renderAll(); }
+    S.lastMove = null; $("review").innerHTML = ""; setStatus("Saved game opened. Press “End game & review” to review it."); renderAll(); }
 });
 
-/* ---------------- board-area selection on the preview ---------------- */
+/* ================= board-area selection ================= */
 const pv = $("preview");
 pv.addEventListener("pointerdown", e => {
   if (!S.frame.width) return; pv.setPointerCapture(e.pointerId);
@@ -361,27 +578,33 @@ pv.addEventListener("pointermove", e => {
   drawPreview();
 });
 pv.addEventListener("pointerup", () => {
-  if (S.drag && S.drag.size > 40) { S.region = S.drag; store.set("region", S.region); S.cal = null; setStatus("Board area set. Put the pieces in the starting position and press Calibrate."); }
-  S.p0 = null; S.drag = null; drawPreview();
+  if (S.drag && S.drag.size > 40) { S.region = S.drag; store.set("region", S.region); S.cal = null; setStep(2);
+    setStatus("Board area set. Put the pieces in the starting position and press Calibrate."); }
+  S.p0 = null; S.drag = null; drawPreview(); renderPills();
 });
-function nudge(dx, dy, ds) { if (!S.region) return; S.region = {x: S.region.x + dx, y: S.region.y + dy, size: Math.max(40, S.region.size + ds)}; store.set("region", S.region); S.cal = null; drawPreview(); }
+function nudge(dx, dy, ds) { if (!S.region) return; S.region = {x: S.region.x + dx, y: S.region.y + dy, size: Math.max(40, S.region.size + ds)};
+  store.set("region", S.region); S.cal = null; renderPills(); drawPreview(); }
 
-/* ---------------- wiring ---------------- */
+/* ================= wiring ================= */
 $("btnShare").onclick = () => S.stream ? stopShare() : share();
 $("btnCal").onclick = calibrateNow;
 $("btnNew").onclick = newGame;
-$("btnScreenPos").onclick = useScreenPosition;
+$("btnScreenPos").onclick = readScreenPosition;
 $("btnFen").onclick = loadFen;
 $("btnUndo").onclick = undo;
 $("btnReview").onclick = endAndReview;
-$("btnPgn").onclick = async () => { try { await navigator.clipboard.writeText(pgn()); setStatus("PGN copied."); } catch { setStatus("Copy blocked by the browser.", true); } };
+$("btnPgn").onclick = async () => { try { await navigator.clipboard.writeText(S.game.pgn()); setStatus("PGN copied.", "ok"); } catch { setStatus("The browser blocked copying.", "bad"); } };
 $("flip").checked = S.blackBottom;
-$("flip").onchange = e => { S.blackBottom = e.target.checked; store.set("blackBottom", S.blackBottom); S.cal = null; setStatus("Orientation changed - calibrate again."); renderBoard(); };
-$("training").onchange = e => { S.training = e.target.checked && !S.finished; if (!S.training) S.lines = []; analyseLive(); };
+$("flip").onchange = e => { S.blackBottom = e.target.checked; store.set("blackBottom", S.blackBottom); S.cal = null; setStatus("Orientation changed - calibrate again."); renderBoard(); renderPills(); };
+$("training").onchange = e => { S.training = e.target.checked && !S.finished; e.target.checked = S.training; analyseLive(); renderPills(); };
+$("think").onchange = $("mpv").onchange = () => analyseLive();
 document.querySelectorAll("[data-nudge]").forEach(b => b.onclick = () => nudge(...b.dataset.nudge.split(",").map(Number)));
-renderAll(); setStatus("Press “Share screen” and pick the window or tab with the board.");
+document.querySelectorAll("[data-tab]").forEach(b => b.onclick = () => showTab(b.dataset.tab));
+if (engine.err) setStatus("Stockfish could not start in this browser: " + engine.err.message, "bad");
+else setStatus("Start with “Share screen” and pick the window or tab that shows the board.");
+setStep(S.region ? 1 : 1); showTab("why"); renderAll();
 
 /* test hooks (used by test.html only) */
-window.CC = {S, engine, calibrate, readBoard, squareFeatures, reviewFromEvals, tick, observe, newGame, endAndReview,
-             setRegion: r => { S.region = r; }, calibrateNow, analyseLive};
+window.CC = {S, engine, calibrate, scan, classify, squareFeatures, explainLine, reviewFromEvals, tick, newGame,
+             endAndReview, calibrateNow, analyseLive, readScreenPosition, setRegion: r => { S.region = r; }};
 })();
