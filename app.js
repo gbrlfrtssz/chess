@@ -6,7 +6,8 @@
 (() => {
 "use strict";
 const $ = id => document.getElementById(id);
-const G = 28, IN = 2, N = G - 2 * IN;                     // 8 squares x 28 px, 24 px inner sample
+const G = 28, IN = 4, N = G - 2 * IN;                     // 8 squares x 28 px; only the 20 px centre is read,
+                                                          // so coordinates printed in square corners are ignored
 const GLYPH = {k: "\u265a", q: "\u265b", r: "\u265c", b: "\u265d", n: "\u265e", p: "\u265f"};
 const NAME = {p: "pawn", n: "knight", b: "bishop", r: "rook", q: "queen", k: "king"};
 const VAL = {p: 1, n: 3, b: 3, r: 5, q: 9, k: 100};
@@ -76,7 +77,9 @@ function calibrate(feats, blackBottom) {
     for (let i = 0; i < v.length; i++) tpl[k][i] += v[i];
   }
   const ok = minPiece > maxEmpty * 1.3;
-  return {ok, bg, tpl, thr: (maxEmpty + minPiece) / 2, blackBottom,
+  const bgSq = new Array(64).fill(null);                // each empty square's own look, learned over time
+  for (let r = 2; r < 6; r++) for (let c = 0; c < 8; c++) bgSq[r * 8 + c] = Float32Array.from(feats[r * 8 + c]);
+  return {ok, bg, bgSq, tpl, thr: (maxEmpty + minPiece) / 2, blackBottom,
           msg: ok ? "Calibrated" : "Pieces and empty squares look too alike. Is the board in the starting position, and is the blue square tight around the 64 squares?"};
 }
 function pieceScore(cal, v, sym, r, c) {               // similarity of a square to a piece
@@ -85,11 +88,17 @@ function pieceScore(cal, v, sym, r, c) {               // similarity of a square
   const other = cal.tpl[sym + "|" + (sqKey(r, c) === "L" ? "D" : "L")];
   return other ? cosine(v, other) * 0.85 : 0;          // not seen on this colour yet: weaker evidence
 }
-function learn(cal, feats, placement) {                // after a confirmed move: update templates
+const bgOf = (cal, i) => cal.bgSq[i] || cal.bg[sqKey(Math.floor(i / 8), i % 8)];
+function learn(cal, feats, placement) {                // after a confirmed move: update templates + empty squares
   const g = placementGrid(placement, cal.blackBottom);
   for (let r = 0; r < 8; r++) for (let c = 0; c < 8; c++) {
-    const s = g[r][c]; if (s === ".") continue;
-    const {v} = centred(feats[r * 8 + c], cal.bg[sqKey(r, c)]), k = s + "|" + sqKey(r, c);
+    const s = g[r][c], i = r * 8 + c;
+    if (s === ".") {
+      const f = feats[i], b = cal.bgSq[i];
+      if (!b) cal.bgSq[i] = Float32Array.from(f); else for (let j = 0; j < b.length; j++) b[j] = b[j] * 0.7 + f[j] * 0.3;
+      continue;
+    }
+    const {v} = centred(feats[i], cal.bg[sqKey(r, c)]), k = s + "|" + sqKey(r, c);
     if (!cal.tpl[k]) { cal.tpl[k] = v; continue; }
     const t = cal.tpl[k], norm = Math.sqrt(t.reduce((a, x) => a + x * x, 0)) / (Math.sqrt(v.reduce((a, x) => a + x * x, 0)) || 1);
     for (let i = 0; i < t.length; i++) t[i] = t[i] * 0.85 + v[i] * norm * 0.15;
@@ -97,17 +106,19 @@ function learn(cal, feats, placement) {                // after a confirmed move
 }
 /* One frame -> occupancy of all 64 squares (robust) + per-square vectors for piece scoring. */
 function scan(feats, cal) {
-  const occ = [], conf = [], vec = [];
+  const prob = [], conf = [], vec = [];
   for (let r = 0; r < 8; r++) for (let c = 0; c < 8; c++) {
-    const {v, e} = centred(feats[r * 8 + c], cal.bg[sqKey(r, c)]);
-    vec.push(v); occ.push(e >= cal.thr ? "1" : "0");
-    conf.push(Math.min(1, Math.abs(e - cal.thr) / (cal.thr * 0.45)));
+    const i = r * 8 + c, {e} = centred(feats[i], bgOf(cal, i)), {v} = centred(feats[i], cal.bg[sqKey(r, c)]);
+    vec.push(v);
+    const pr = 1 / (1 + Math.exp(-(e - cal.thr) / (cal.thr * 0.12)));   // chance the square holds a piece
+    prob.push(pr); conf.push(Math.abs(pr - 0.5) * 2);
   }
-  // occupancy in board order (a8..h1) regardless of orientation
-  const grid = []; for (let r = 0; r < 8; r++) grid.push(occ.slice(r * 8, r * 8 + 8));
-  const boardOcc = (cal.blackBottom ? grid.map(x => [...x].reverse()).reverse() : grid).flat().join("");
-  return {occ: boardOcc, conf, vec, low: conf.filter(x => x < 0.3).length};
+  // board order (a8..h1) whatever the orientation
+  const toBoard = a => cal.blackBottom ? [...a].reverse() : a;
+  const p = toBoard(prob);
+  return {occ: p.map(x => x > 0.5 ? "1" : "0").join(""), p, conf, vec, low: conf.filter(x => x < 0.3).length};
 }
+const occCost = (occ, p) => { let c = 0; for (let i = 0; i < 64; i++) c += Math.abs((occ[i] === "1" ? 1 : 0) - p[i]); return c; };
 function classify(sc, cal) {                            // full position guess (for "Use screen position")
   const syms = "PNBRQKpnbrqk".split(""), g = [];
   for (let r = 0; r < 8; r++) { g.push([]); for (let c = 0; c < 8; c++) {
@@ -129,22 +140,22 @@ function matchMoves(game, sc, cal) {
       if (g[r][c] !== "." && g[r][c] !== g0[r][c]) s += pieceScore(cal, sc.vec[r * 8 + c], g[r][c], r, c);
     return s;
   };
-  for (const m of game.moves({verbose: true})) {
-    game.move(m); const pl = game.fen().split(" ")[0];
-    if (occOf(pl) === sc.occ) cands.push({moves: [m], s: score(pl) + 1000});
-    game.undo();
-  }
+  /* soft match: every square votes with its probability, so one blurry square can't block a move */
+  const stay = occCost(occOf(before), sc.p), limit = Math.min(1.6, stay - 0.6);
+  const consider = (moves, pl) => { const cost = occCost(occOf(pl), sc.p); if (cost >= limit) return;
+    // promotions: a queen unless the picture clearly shows another piece
+    const under = moves.some(m => m.promotion && m.promotion !== "q") ? 0.3 : 0;
+    cands.push({moves, cost, s: score(pl) - under}); };
+  for (const m of game.moves({verbose: true})) { game.move(m); consider([m], game.fen().split(" ")[0]); game.undo(); }
   if (!cands.length) for (const m of game.moves({verbose: true})) {
     game.move(m);
-    for (const m2 of game.moves({verbose: true})) {
-      game.move(m2); const pl = game.fen().split(" ")[0];
-      if (occOf(pl) === sc.occ) cands.push({moves: [m, m2], s: score(pl)});
-      game.undo();
-    }
+    for (const m2 of game.moves({verbose: true})) { game.move(m2); consider([m, m2], game.fen().split(" ")[0]); game.undo(); }
     game.undo();
   }
-  cands.sort((a, b) => b.s - a.s);
-  return cands[0]?.moves || null;
+  if (!cands.length) return null;
+  const best = Math.min(...cands.map(c => c.cost));
+  const close = cands.filter(c => c.cost <= best + 0.35).sort((a, b) => a.moves.length - b.moves.length || b.s - a.s);
+  return close[0].moves;
 }
 
 /* ================= board geometry (for explanations) ================= */
@@ -364,19 +375,19 @@ function tick(src) {
   const feats = squareFeatures(S.frame, S.region), sc = scan(feats, S.cal);
   S.lastScan = sc; S.lastFeats = feats; drawPreview();
   if (!S.tracking || S.finished) return;
-  if (sc.low) { S.same = 0; $("recog").textContent = `${sc.low} square${sc.low > 1 ? "s" : ""} unclear (animation or something covering the board)`; return; }
   if (sc.occ === S.lastOcc) S.same++; else { S.lastOcc = sc.occ; S.same = 1; }
-  $("recog").textContent = S.same < 3 ? "Reading…" : "Board read OK";
+  $("recog").textContent = (S.same < 3 ? "Reading…" : "Board read OK") + (sc.low ? ` · ${sc.low} blurry square${sc.low > 1 ? "s" : ""}` : "");
   if (S.same >= 3 && sc.occ !== S.stableOcc) observe(sc);
 }
 
 /* ================= moves ================= */
 const pl = () => S.game.fen().split(" ")[0];
 function observe(sc) {
-  if (sc.occ === occOf(pl())) { S.stableOcc = sc.occ; S.mismatch = 0; return; }
-  const ms = matchMoves(S.game, sc, S.cal);
+  if (occCost(occOf(pl()), sc.p) < 0.6) { S.stableOcc = sc.occ; S.mismatch = 0; return; }   // nothing moved (a capture changes 1 square)
+  let ms = matchMoves(S.game, sc, S.cal);
+  if (!ms) { const fix = repairPromotion(sc); if (fix) { S.game = fix.game; ms = fix.moves; setStatus("Corrected an earlier promotion.", "ok"); } }
   if (!ms) {
-    if (sc.occ === occOf(START) && S.game.history().length) { newGame(); setStatus("Pieces back on the starting squares: new game started."); S.stableOcc = sc.occ; return; }
+    if (occCost(occOf(START), sc.p) < 1.2 && S.game.history().length) { newGame(); setStatus("Pieces back on the starting squares: new game started."); S.stableOcc = sc.occ; return; }
     if (++S.mismatch === 1) setStatus("This change isn't a legal move from the current position. Undo, or use 'Read position from screen'.", "bad");
     return;
   }
@@ -386,6 +397,23 @@ function observe(sc) {
   S.lastMove = ms[ms.length - 1]; S.lines = [];
   setStatus("Played " + ms.map(m => m.san).join(", ") + (S.game.game_over() ? " - game over" : ""), "ok");
   saveCurrent(); renderAll(); analyseLive();
+}
+/* A later move only makes sense if an earlier promotion was a different piece: rebuild with it. */
+function repairPromotion(sc) {
+  const hist = S.game.history({verbose: true}), start = S.game.header().FEN || new Chess().fen();
+  for (let k = hist.length - 1; k >= Math.max(0, hist.length - 16); k--) {
+    if (!hist[k].promotion) continue;
+    for (const alt of "qrbn") {
+      if (alt === hist[k].promotion) continue;
+      const c = new Chess(); c.load(start); let ok = true;
+      for (let i = 0; i < hist.length && ok; i++)
+        ok = !!c.move({from: hist[i].from, to: hist[i].to, promotion: i === k ? alt : hist[i].promotion});
+      if (!ok) continue;
+      const ms = matchMoves(c, sc, S.cal);
+      if (ms) return {game: c, moves: ms};
+    }
+  }
+  return null;
 }
 function analyseLive() {
   if (!S.training || S.finished || S.game.game_over()) { engine.stop(); S.lines = []; renderEngine(); return; }
@@ -398,7 +426,9 @@ function drawPreview() {
   const pc = $("preview"), ctx = pc.getContext("2d");
   if (!S.frame.width) return;
   const sc = Math.min(pc.clientWidth / S.frame.width, 1) || 1;
-  pc.width = Math.round(S.frame.width * sc); pc.height = Math.round(S.frame.height * sc); S.scale = sc;
+  const w = Math.round(S.frame.width * sc), h = Math.round(S.frame.height * sc);
+  if (pc.width !== w || pc.height !== h) { pc.width = w; pc.height = h; }
+  S.scale = sc;
   ctx.drawImage(S.frame, 0, 0, pc.width, pc.height);
   const r = S.drag || S.region; if (!r) return;
   const x = r.x * sc, y = r.y * sc, s = r.size * sc, q = s / 8;
@@ -407,9 +437,18 @@ function drawPreview() {
   ctx.lineWidth = 2; ctx.strokeStyle = "#5b8cff"; ctx.strokeRect(x, y, s, s);
   ctx.strokeStyle = "rgba(91,140,255,.35)"; ctx.lineWidth = 1;
   for (let i = 1; i < 8; i++) { ctx.beginPath(); ctx.moveTo(x + i * q, y); ctx.lineTo(x + i * q, y + s); ctx.moveTo(x, y + i * q); ctx.lineTo(x + s, y + i * q); ctx.stroke(); }
-  if (S.lastScan && $("debug").checked) S.lastScan.conf.forEach((c, i) => {
-    if (c < 0.3) { ctx.fillStyle = "rgba(255,90,90,.5)"; ctx.fillRect(x + (i % 8) * q, y + Math.floor(i / 8) * q, q, q); }
+  drawZoom(r);
+}
+function drawZoom(r) {                                 // square close-up of the selected area
+  const z = $("zoom"), ctx = z.getContext("2d"), n = z.width = z.height = 320, q = n / 8;
+  ctx.imageSmoothingQuality = "high";
+  ctx.drawImage(S.frame, r.x, r.y, r.size, r.size, 0, 0, n, n);
+  ctx.strokeStyle = "rgba(91,140,255,.8)"; ctx.lineWidth = 1;
+  for (let i = 0; i <= 8; i++) { ctx.beginPath(); ctx.moveTo(i * q, 0); ctx.lineTo(i * q, n); ctx.moveTo(0, i * q); ctx.lineTo(n, i * q); ctx.stroke(); }
+  if (S.lastScan && $("debug").checked && !S.drag) S.lastScan.conf.forEach((c, i) => {
+    if (c < 0.3) { ctx.fillStyle = "rgba(255,90,90,.45)"; ctx.fillRect((i % 8) * q, Math.floor(i / 8) * q, q, q); }
   });
+  $("zoomWrap").classList.add("live");
 }
 const ARROW_COL = ["#5b8cff", "#34d399", "#fbbf24"];
 function renderBoard() {
@@ -494,7 +533,7 @@ function newGame() {
   renderAll(); analyseLive();
 }
 function readScreenPosition() {
-  if (!S.lastScan || S.lastScan.low) { setStatus("No clear view of the board yet.", "bad"); return; }
+  if (!S.lastScan) { setStatus("No clear view of the board yet.", "bad"); return; }
   const placement = classify(S.lastScan, S.cal), turn = $("turn").value, fen = `${placement} ${turn} - - 0 1`;
   const c = new Chess(); if (!c.load(fen)) { setStatus("That doesn't look like a legal position. Try again or load a FEN.", "bad"); return; }
   S.game = c; S.finished = false; S.stableOcc = S.lastScan.occ; S.tracking = true; S.lastMove = null; S.mismatch = 0;
@@ -566,13 +605,16 @@ $("saved").addEventListener("click", async e => {
 
 /* ================= board-area selection ================= */
 const pv = $("preview");
+function toFrame(e) {                                   // screen point -> frame pixel (x and y scaled separately)
+  const r = pv.getBoundingClientRect();
+  return {x: (e.clientX - r.left) * S.frame.width / r.width, y: (e.clientY - r.top) * S.frame.height / r.height};
+}
 pv.addEventListener("pointerdown", e => {
   if (!S.frame.width) return; pv.setPointerCapture(e.pointerId);
-  const r = pv.getBoundingClientRect(); S.p0 = {x: (e.clientX - r.left) / S.scale, y: (e.clientY - r.top) / S.scale};
+  S.p0 = toFrame(e);
 });
 pv.addEventListener("pointermove", e => {
-  if (!S.p0) return; const r = pv.getBoundingClientRect();
-  const x = (e.clientX - r.left) / S.scale, y = (e.clientY - r.top) / S.scale;
+  if (!S.p0) return; const {x, y} = toFrame(e);
   const size = Math.max(Math.abs(x - S.p0.x), Math.abs(y - S.p0.y));
   S.drag = {x: Math.round(x < S.p0.x ? S.p0.x - size : S.p0.x), y: Math.round(y < S.p0.y ? S.p0.y - size : S.p0.y), size: Math.round(size)};
   drawPreview();

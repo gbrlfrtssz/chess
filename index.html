@@ -24,8 +24,8 @@ button,input,select{font:inherit;color:inherit}
 .pill::before{content:"";width:7px;height:7px;border-radius:50%;background:#3a4152;transition:.25s}
 .pill[data-on=true]{color:var(--ink);border-color:#2f3b57}.pill[data-on=true]::before{background:var(--ok);box-shadow:0 0 0 3px rgba(52,211,153,.18)}
 /* layout */
-.app{display:grid;grid-template-columns:330px minmax(0,1fr) 390px;gap:18px;padding:18px 22px;max-width:1680px;margin:auto;align-items:start}
-@media(max-width:1250px){.app{grid-template-columns:320px minmax(0,1fr)}.right{grid-column:1/-1}}
+.app{display:grid;grid-template-columns:400px minmax(0,1fr) 380px;gap:18px;padding:18px 22px;max-width:1680px;margin:auto;align-items:start}
+@media(max-width:1300px){.app{grid-template-columns:380px minmax(0,1fr)}.right{grid-column:1/-1}}
 @media(max-width:820px){.app{grid-template-columns:minmax(0,1fr);padding:12px}.top{padding:12px}}
 .card{background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:16px}
 .stack{display:grid;gap:14px}
@@ -46,11 +46,16 @@ select,input[type=text]{background:var(--bg2);border:1px solid var(--line);borde
 .step p{margin:2px 0 10px;color:var(--mut);font-size:13px}
 #previewWrap{position:relative;border-radius:10px;overflow:hidden;background:var(--bg2);border:1px dashed #303a50;margin:6px 0}
 #previewWrap.live{border-style:solid}
-#preview{width:100%;display:block;cursor:crosshair;touch-action:none;min-height:150px}
+#preview{width:100%;height:auto;display:block;cursor:crosshair;touch-action:none}
+#previewWrap:not(.live){aspect-ratio:16/9}
+.zoomrow{display:grid;grid-template-columns:minmax(0,1fr) 112px;gap:10px;align-items:start;margin-top:4px}
+#zoomWrap{aspect-ratio:1;border-radius:10px;overflow:hidden;background:var(--bg2);border:1px dashed #303a50;position:relative}
+#zoomWrap.live{border-style:solid}#zoom{width:100%;height:100%;display:block}
+#zoomWrap:not(.live)::after{content:"Close-up of the selected board";position:absolute;inset:0;display:grid;place-items:center;text-align:center;padding:20px;color:var(--mut);font-size:12.5px}
 #previewWrap:not(.live) #preview{opacity:.25}
 .ph{position:absolute;inset:0;display:grid;place-items:center;color:var(--mut);font-size:13px;pointer-events:none}
 #previewWrap.live .ph{display:none}
-.nudges{display:grid;grid-template-columns:repeat(6,1fr);gap:6px}.nudges button{min-height:34px;padding:4px}
+.nudges{display:grid;grid-template-columns:repeat(2,1fr);gap:6px}.nudges button{min-height:36px;padding:4px}
 details{margin-top:6px}summary{cursor:pointer;color:var(--mut);font-size:13px;padding:6px 0}
 #status{margin:0;padding:10px 12px;border-radius:10px;background:var(--bg2);font-size:13px;border-left:3px solid var(--acc)}
 #status[data-kind=bad]{border-color:var(--bad)}#status[data-kind=ok]{border-color:var(--ok)}
@@ -136,9 +141,13 @@ ol.rv li{padding:4px 8px;border-radius:7px}.rv .num{color:var(--mut)}
       <div class="step" data-step="2"><div class="dot">2</div><div>
         <b>Mark the board</b><p>Drag a square around the 64 squares, then calibrate with the pieces in the starting position.</p>
         <div id="previewWrap"><canvas id="preview" aria-label="Screen preview: drag to select the board"></canvas><div class="ph">Preview appears here</div></div>
-        <div class="nudges" aria-label="Fine-tune the board area">
-          <button data-nudge="-2,0,0" title="Left">←</button><button data-nudge="2,0,0" title="Right">→</button><button data-nudge="0,-2,0" title="Up">↑</button><button data-nudge="0,2,0" title="Down">↓</button><button data-nudge="0,0,-4" title="Smaller">−</button><button data-nudge="0,0,4" title="Bigger">+</button>
+        <div class="zoomrow">
+          <div id="zoomWrap"><canvas id="zoom" aria-label="Close-up of the selected board: grid lines should sit on the square edges"></canvas></div>
+          <div class="nudges" aria-label="Fine-tune the board area">
+            <button data-nudge="0,-1,0" title="Up">↑</button><button data-nudge="0,1,0" title="Down">↓</button><button data-nudge="-1,0,0" title="Left">←</button><button data-nudge="1,0,0" title="Right">→</button><button data-nudge="0,0,-2" title="Smaller">−</button><button data-nudge="0,0,2" title="Bigger">+</button>
+          </div>
         </div>
+        <p class="muted small" style="margin:6px 0 0">In the close-up, the blue lines should sit on the square edges. Use the arrows to line them up.</p>
         <div class="row" style="margin-top:10px"><label class="chk"><input type="checkbox" id="flip"> Black at the bottom</label></div>
         <button id="btnCal" class="pri wide" style="margin-top:10px">Calibrate</button></div></div>
       <div class="step" data-step="3"><div class="dot">3</div><div>
