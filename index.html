@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chess Companion Web</title>
+<style>
+:root{color-scheme:dark;--bg:#111318;--panel:#1a1d24;--line:#2a2e38;--ink:#e6e8ee;--mut:#8b91a1;--acc:#3b82f6;--l:#e3d3b4;--d:#a17a56}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,"Segoe UI",Ubuntu,sans-serif}
+header{padding:14px 20px;border-bottom:1px solid var(--line);display:flex;gap:16px;align-items:baseline;flex-wrap:wrap}
+h1{font-size:20px;margin:0}h2{font-size:15px;margin:0 0 8px}
+.muted{color:var(--mut)}.bad{color:#f87171}
+main{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr);gap:16px;padding:16px 20px;max-width:1400px;margin:auto}
+@media(max-width:900px){main{grid-template-columns:minmax(0,1fr)}}
+section{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px;margin-bottom:16px}
+button{background:#262a34;color:var(--ink);border:1px solid #3a3f4d;border-radius:7px;padding:8px 12px;font:inherit;cursor:pointer;min-height:38px}
+button:hover{border-color:var(--acc)}button.pri{background:var(--acc);border-color:var(--acc);color:#fff}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:8px 0}
+input,select{background:#0f1115;color:var(--ink);border:1px solid #3a3f4d;border-radius:7px;padding:7px 9px;font:inherit}
+#fen{width:100%}
+#preview{width:100%;background:#0b0c0f;border-radius:6px;cursor:crosshair;touch-action:none;min-height:200px;display:block}
+#board{display:grid;grid-template-columns:repeat(8,1fr);aspect-ratio:1;width:min(100%,420px);border-radius:6px;overflow:hidden}
+.sq{display:flex;align-items:center;justify-content:center;font-size:clamp(20px,4.2vw,40px);line-height:1;position:relative}
+.sq.l{background:var(--l)}.sq.d{background:var(--d)}
+.sq.lm::after{content:"";position:absolute;inset:0;background:rgba(250,204,21,.35)}
+.sq.bm::after{content:"";position:absolute;inset:0;background:rgba(59,130,246,.45)}
+.sq span{position:relative;z-index:1}.sq .w{color:#fff;-webkit-text-stroke:1.2px #222}.sq .b{color:#151515}
+.line{padding:6px 0;border-bottom:1px solid var(--line)}.line b{display:inline-block;min-width:60px}
+#moves span{white-space:nowrap}
+.scope{border-left:3px solid var(--acc);padding:8px 10px;background:#141a26;border-radius:6px;margin:8px 0}
+ol.rv{columns:2;padding-left:22px}@media(max-width:600px){ol.rv{columns:1}}
+.rv .inaccuracy{color:#facc15}.rv .mistake{color:#fb923c}.rv .blunder{color:#f87171}
+#saved{list-style:none;padding:0;margin:0}#saved li{display:flex;gap:6px;flex-wrap:wrap;align-items:center;padding:6px 0;border-bottom:1px solid var(--line)}#saved li span{flex:1}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<header><h1>Chess Companion Web</h1><span class="muted">Screen → board → Stockfish, all in your browser. Nothing is uploaded.</span></header>
+<main>
+<div>
+  <section>
+    <h2>1 · Screen</h2>
+    <div class="row">
+      <button id="btnShare" class="pri">Share screen</button>
+      <button id="btnCal">Calibrate (starting position)</button>
+      <label><input type="checkbox" id="flip"> Black at the bottom</label>
+      <label><input type="checkbox" id="debug" checked> Show recognition</label>
+    </div>
+    <canvas id="preview"></canvas>
+    <div class="row muted">Drag a square around the 64 squares. Fine-tune:
+      <button data-nudge="-2,0,0">←</button><button data-nudge="2,0,0">→</button><button data-nudge="0,-2,0">↑</button><button data-nudge="0,2,0">↓</button>
+      <button data-nudge="0,0,-4">smaller</button><button data-nudge="0,0,4">bigger</button></div>
+    <p id="status"></p><p id="recog" class="muted"></p>
+  </section>
+  <section>
+    <h2>Review</h2>
+    <div class="row"><button id="btnReview" class="pri">End game &amp; review</button>
+      <label class="muted">time per position <select id="reviewMs"><option value="300">0.3 s</option><option value="700" selected>0.7 s</option><option value="1500">1.5 s</option></select></label></div>
+    <div id="review"></div>
+  </section>
+</div>
+<div>
+  <section>
+    <h2>2 · Game</h2>
+    <div id="board"></div>
+    <div class="row"><button id="btnNew">New game</button><button id="btnUndo">Undo</button><button id="btnPgn">Copy PGN</button></div>
+    <div class="row"><button id="btnScreenPos">Use screen position</button>
+      <select id="turn"><option value="w">White to move</option><option value="b">Black to move</option></select></div>
+    <div class="row"><input id="fen" aria-label="FEN"><button id="btnFen">Load FEN</button></div>
+    <div id="moves"></div>
+  </section>
+  <section>
+    <h2>3 · Engine</h2>
+    <div class="scope"><label><input type="checkbox" id="training"> <b>Training board</b> - a bot game, the demo or my own analysis</label>
+      <div class="muted">Live suggestions are not for games against other people. For those, play normally and press “End game &amp; review” afterwards.</div></div>
+    <div class="row muted">Think <select id="think"><option>0.5</option><option selected>1</option><option>2</option><option>4</option></select> s ·
+      lines <select id="mpv"><option>1</option><option>2</option><option selected>3</option></select></div>
+    <div id="lines"></div>
+  </section>
+  <section><h2>Saved games</h2><ul id="saved"></ul></section>
+</div>
+</main>
+<script src="chess.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
