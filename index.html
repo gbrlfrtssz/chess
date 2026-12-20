@@ -56,7 +56,13 @@ select,input[type=text]{background:var(--bg2);border:1px solid var(--line);borde
 .ph{position:absolute;inset:0;display:grid;place-items:center;color:var(--mut);font-size:13px;pointer-events:none}
 #previewWrap.live .ph{display:none}
 .nudges{display:grid;grid-template-columns:repeat(2,1fr);gap:6px}.nudges button{min-height:36px;padding:4px}
-details{margin-top:6px}summary{cursor:pointer;color:var(--mut);font-size:13px;padding:6px 0}
+details{margin-top:6px}
+.iplay{display:flex;align-items:center;gap:10px;margin-top:12px}
+.seg{display:flex;flex:1;background:var(--bg2);border:1px solid var(--line);border-radius:11px;padding:3px;gap:3px}
+.seg button{flex:1;border:0;background:transparent;min-height:36px;font-weight:600;color:var(--mut);display:flex;align-items:center;justify-content:center;gap:6px}
+.seg button[aria-checked=true]{background:var(--card2);color:var(--ink);box-shadow:0 0 0 1px #3a4766}
+.dotc{width:14px;height:14px;border-radius:50%;display:inline-block}.dotc.w{background:#f4f6fb;box-shadow:0 0 0 1px #8d95a8}.dotc.b{background:#15171c;box-shadow:0 0 0 1px #8d95a8}
+#why.still article.card{animation:none}summary{cursor:pointer;color:var(--mut);font-size:13px;padding:6px 0}
 #status{margin:0;padding:10px 12px;border-radius:10px;background:var(--bg2);font-size:13px;border-left:3px solid var(--acc)}
 #status[data-kind=bad]{border-color:var(--bad)}#status[data-kind=ok]{border-color:var(--ok)}
 label.chk{display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px}
@@ -67,6 +73,7 @@ input[type=checkbox]{width:17px;height:17px;accent-color:var(--acc)}
 #evalbar{width:22px;border-radius:8px;background:#1c1f27;overflow:hidden;position:relative;flex:none;border:1px solid var(--line)}
 #evalFill{position:absolute;left:0;right:0;bottom:0;height:50%;background:linear-gradient(#fff,#dfe5f2);transition:height .6s cubic-bezier(.2,.8,.2,1)}
 #evalFill[data-side=b]{background:linear-gradient(#2b2f38,#1b1e25)}
+#evalbar:has(#evalFill[data-side=b]):not(.idle){background:#e9edf5}#evalbar:has(#evalFill[data-side=b]) #evalTxt{color:#fff}
 #evalbar[data-flip] {background:#eef1f7}
 #evalTxt{position:absolute;left:0;right:0;bottom:6px;text-align:center;font-size:10px;font-weight:700;color:#0b0d12;z-index:1}
 #evalbar.idle #evalFill{background:#2a2f3b}
@@ -148,7 +155,9 @@ ol.rv li{padding:4px 8px;border-radius:7px}.rv .num{color:var(--mut)}
           </div>
         </div>
         <p class="muted small" style="margin:6px 0 0">In the close-up, the blue lines should sit on the square edges. Use the arrows to line them up.</p>
-        <div class="row" style="margin-top:10px"><label class="chk"><input type="checkbox" id="flip"> Black at the bottom</label></div>
+        <div class="iplay"><span class="small muted">I play</span>
+          <div class="seg" role="radiogroup" aria-label="I play"><button role="radio" data-color="w"><span class="dotc w"></span> White</button><button role="radio" data-color="b"><span class="dotc b"></span> Black</button></div></div>
+        <p class="muted small" style="margin:6px 0 0">Calibrating detects which side is at the bottom and sets this for you.</p>
         <button id="btnCal" class="pri wide" style="margin-top:10px">Calibrate</button></div></div>
       <div class="step" data-step="3"><div class="dot">3</div><div>
         <b>Play</b><p>Moves are read automatically. Put the pieces back on the start squares to begin a new game.</p>
@@ -161,6 +170,7 @@ ol.rv li{padding:4px 8px;border-radius:7px}.rv .num{color:var(--mut)}
           <div class="row"><select id="turn" aria-label="Side to move"><option value="w">White to move</option><option value="b">Black to move</option></select>
             <button id="btnScreenPos">Read position from screen</button></div>
           <div class="row"><input type="text" id="fen" aria-label="FEN" style="flex:1"><button id="btnFen">Load FEN</button></div>
+          <label class="chk"><input type="checkbox" id="flip"> Black pieces at the bottom of the screen (normally detected)</label>
           <label class="chk"><input type="checkbox" id="debug" checked> Mark unclear squares on the preview</label>
           <p id="recog" class="muted small" style="margin:0"></p>
         </div></details>

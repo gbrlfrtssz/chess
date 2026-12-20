@@ -60,6 +60,13 @@ const occOf = placement => placementGrid(placement, false).flat().map(s => s ===
 /* Templates are kept per piece AND per square colour ("Q|L", "Q|D").
  * The start position has no light-square example of some pieces (e.g. a queen), so those
  * are learned during the game; until then any template of that piece is used. */
+/* Starting position on screen: are the white pieces at the bottom or the top? */
+function detectBlackBottom(feats) {
+  const mean = f => f.reduce((a, x) => a + x, 0) / f.length;
+  let top = 0, bottom = 0;
+  for (let c = 0; c < 8; c++) for (const r of [0, 1]) { top += mean(feats[r * 8 + c]) - mean(feats[(r + 2) * 8 + c]); bottom += mean(feats[(7 - r) * 8 + c]) - mean(feats[(5 - r) * 8 + c]); }
+  return top > bottom;                                   // brighter pieces on top = white at the top
+}
 function calibrate(feats, blackBottom) {
   const g = placementGrid(START, blackBottom), bg = {L: new Float32Array(N * N), D: new Float32Array(N * N)}, cnt = {L: 0, D: 0};
   for (let r = 2; r < 6; r++) for (let c = 0; c < 8; c++) {
@@ -333,7 +340,7 @@ function reviewFromEvals(sans, ucis, fens, evals, bests) {
 
 /* ================= state ================= */
 const S = {stream: null, video: document.createElement("video"), frame: document.createElement("canvas"),
-  region: store.get("region", null), cal: null, game: new Chess(), blackBottom: store.get("blackBottom", false),
+  region: store.get("region", null), cal: null, game: new Chess(), blackBottom: store.get("blackBottom", false), myColor: store.get("myColor", "w"),
   lastOcc: null, same: 0, stableOcc: null, tracking: false, training: false, finished: false, lines: [],
   timer: null, step: 1, tab: "why", lastScan: null, mismatch: 0};
 S.video.muted = true; S.video.playsInline = true;
@@ -415,6 +422,13 @@ function repairPromotion(sc) {
   }
   return null;
 }
+function setMyColor(col) {
+  S.myColor = col; store.set("myColor", col);
+  document.querySelectorAll("[data-color]").forEach(b => b.setAttribute("aria-checked", b.dataset.color === col));
+  renderAll();
+}
+const myTurn = () => S.game.turn() === S.myColor;
+const me = () => S.myColor === "w" ? "White" : "Black";
 function analyseLive() {
   if (!S.training || S.finished || S.game.game_over()) { engine.stop(); S.lines = []; renderEngine(); return; }
   S.lines = []; renderEngine();
@@ -464,7 +478,7 @@ function renderBoard() {
 function sqXY(s) { const f = FILES.indexOf(s[0]), r = +s[1] - 1; return S.blackBottom ? [7 - f + .5, r + .5] : [f + .5, 7 - r + .5]; }
 function renderArrows() {
   const svg = $("arrows");
-  if (!S.training || !S.lines.length) { svg.innerHTML = ""; return; }
+  if (!S.training || !S.lines.length || !myTurn()) { svg.innerHTML = ""; return; }
   let h = ""; const seen = new Set();
   S.lines.slice(0, 3).forEach((l, i) => {
     const u = l.pv[0]; if (!u || seen.has(u.slice(0, 4))) return; seen.add(u.slice(0, 4));
@@ -486,9 +500,10 @@ function renderEvalBar() {
   if (!S.training || !S.lines.length) { bar.style.height = "50%"; txt.textContent = ""; $("evalbar").classList.add("idle"); return; }
   $("evalbar").classList.remove("idle");
   const w = whitePov(S.lines[0], S.game.fen()), cp = capped(w.cp, w.mate), pct = winPct(cp);
-  const white = S.blackBottom ? 100 - pct : pct;
-  bar.style.height = white + "%"; bar.dataset.side = S.blackBottom ? "b" : "w";
-  txt.textContent = w.mate != null ? "M" + Math.abs(w.mate) : (Math.abs(w.cp) / 100).toFixed(1);
+  const mine = S.myColor === "w" ? pct : 100 - pct;            // my side fills from the bottom
+  bar.style.height = mine + "%"; bar.dataset.side = S.myColor;
+  const v = S.myColor === "w" ? w : {cp: w.cp == null ? null : -w.cp, mate: w.mate == null ? null : -w.mate};
+  txt.textContent = v.mate != null ? (v.mate > 0 ? "M" : "-M") + Math.abs(v.mate) : (v.cp >= 0 ? "+" : "") + (v.cp / 100).toFixed(1);
 }
 function renderEngine() {
   renderArrows(); renderEvalBar();
@@ -499,17 +514,20 @@ function renderEngine() {
       Playing a person online? Play normally and press <b>End game &amp; review</b> afterwards.</p></div>`; return;
   }
   if (S.game.game_over()) { el.innerHTML = `<div class="empty"><p><b>Game over.</b></p><p class="muted">Press “End game &amp; review” to see every move rated.</p></div>`; return; }
+  if (!myTurn()) { el.innerHTML = `<div class="empty"><div class="big">⏳</div><p><b>Opponent's move</b></p>
+      <p class="muted">You play ${me()}. Your suggestions appear as soon as ${S.myColor === "w" ? "Black" : "White"} moves.</p></div>`; return; }
   if (!S.lines.length) { el.innerHTML = `<div class="empty"><div class="spin"></div><p class="muted">Stockfish is thinking…</p></div>`; return; }
-  const fen = S.game.fen(), top = S.lines[0], who = S.game.turn() === "w" ? "White" : "Black";
-  const notes = positionNotes(fen);
-  el.innerHTML = `<p class="muted small">${who} to move · depth ${top.depth}</p>` +
+  const fen = S.game.fen(), top = S.lines[0];
+  const notes = positionNotes(fen), key = fen + S.lines.slice(0, 3).map(l => l.pv[0]).join();
+  el.classList.toggle("still", key === S.cardKey); S.cardKey = key;     // animate only when the moves change
+  el.innerHTML = `<p class="muted small">Your move (${me()}) · depth ${top.depth}</p>` +
     (notes.length ? `<div class="note">${notes.map(esc).join("<br>")}</div>` : "") +
     S.lines.slice(0, 3).map((l, i) => {
       const x = explainLine(fen, l, top, i);
       return `<article class="card" style="--c:${ARROW_COL[i]}"><header><span class="rank">${i + 1}</span><b class="san">${esc(x.san)}</b>
         <span class="score">${esc(fmtScore(l))}</span></header><ul>${x.bullets.map(([k, t]) => `<li class="${k}">${esc(t)}</li>`).join("")}</ul>
         ${x.cont.length ? `<p class="cont"><span class="muted">Then</span> ${esc(x.cont.join(" "))}</p>` : ""}</article>`;
-    }).join("") + `<p class="muted small">Scores are from ${who}'s side: + is good for ${who}.</p>`;
+    }).join("") + `<p class="muted small">Scores are from your side: + is good for you.</p>`;
 }
 function renderMoves() {
   const h = S.game.history(); let t = "";
@@ -547,9 +565,12 @@ function loadFen() {
 function undo() { if (S.game.undo()) { S.stableOcc = occOf(pl()); S.lastMove = null; S.mismatch = 0; renderAll(); analyseLive(); } }
 function calibrateNow() {
   if (!S.region || !S.frame.width) { setStatus("Share the screen and select the board first.", "bad"); return; }
-  S.cal = calibrate(squareFeatures(S.frame, S.region), S.blackBottom);
+  const feats = squareFeatures(S.frame, S.region);
+  if (!$("flip").dataset.manual) { S.blackBottom = detectBlackBottom(feats); $("flip").checked = S.blackBottom; store.set("blackBottom", S.blackBottom); }
+  S.cal = calibrate(feats, S.blackBottom);
   if (!S.cal.ok) { setStatus(S.cal.msg, "bad"); S.cal = null; renderPills(); return; }
-  setStatus("Calibrated. Play your moves - they're read automatically.", "ok"); newGame();
+  setMyColor(S.blackBottom ? "b" : "w");
+  newGame(); setStatus(`Calibrated. You play ${me()} (the pieces at the bottom) - change it under “I play” if not.`, "ok");
 }
 
 /* ================= review & saved games ================= */
@@ -576,7 +597,8 @@ function showReview(rv) {
   const side = (n, s) => s.accuracy == null ? "" : `<div class="acc"><div><b>${n}</b><span class="muted"> · avg loss ${s.acpl.toFixed(0)} cp</span></div>
     <div class="accnum">${s.accuracy.toFixed(0)}<small>%</small></div><div class="chips"><span class="ina">${s.c.inaccuracy} ?!</span><span class="mis">${s.c.mistake} ?</span><span class="blu">${s.c.blunder} ??</span></div></div>`;
   const sym = {inaccuracy: "?!", mistake: "?", blunder: "??"};
-  $("review").innerHTML = `<div class="accs">${side("White", rv.side.w)}${side("Black", rv.side.b)}</div><ol class="rv">` +
+  const lab = c => (c === "w" ? "White" : "Black") + (c === S.myColor ? " (you)" : "");
+  $("review").innerHTML = `<div class="accs">${side(lab("w"), rv.side.w)}${side(lab("b"), rv.side.b)}</div><ol class="rv">` +
     rv.moves.map(m => `<li class="${m.label}"><span class="num">${Math.ceil(m.ply / 2)}${m.mover === "w" ? "." : "…"}</span> <b>${esc(m.san)}${sym[m.label] || ""}</b>` +
       (sym[m.label] ? ` <span class="muted">best ${esc(rv.bestSan[m.ply - 1] || "?")} · −${m.loss} cp</span>` : "") + "</li>").join("") + "</ol>";
 }
@@ -637,7 +659,9 @@ $("btnUndo").onclick = undo;
 $("btnReview").onclick = endAndReview;
 $("btnPgn").onclick = async () => { try { await navigator.clipboard.writeText(S.game.pgn()); setStatus("PGN copied.", "ok"); } catch { setStatus("The browser blocked copying.", "bad"); } };
 $("flip").checked = S.blackBottom;
-$("flip").onchange = e => { S.blackBottom = e.target.checked; store.set("blackBottom", S.blackBottom); S.cal = null; setStatus("Orientation changed - calibrate again."); renderBoard(); renderPills(); };
+$("flip").onchange = e => { e.target.dataset.manual = "1"; S.blackBottom = e.target.checked; store.set("blackBottom", S.blackBottom); S.cal = null; setStatus("Orientation changed - calibrate again."); renderBoard(); renderPills(); };
+document.querySelectorAll("[data-color]").forEach(b => b.onclick = () => { setMyColor(b.dataset.color); analyseLive(); });
+document.querySelectorAll("[data-color]").forEach(b => b.setAttribute("aria-checked", b.dataset.color === S.myColor));
 $("training").onchange = e => { S.training = e.target.checked && !S.finished; e.target.checked = S.training; analyseLive(); renderPills(); };
 $("think").onchange = $("mpv").onchange = () => analyseLive();
 document.querySelectorAll("[data-nudge]").forEach(b => b.onclick = () => nudge(...b.dataset.nudge.split(",").map(Number)));
@@ -647,6 +671,6 @@ else setStatus("Start with “Share screen” and pick the window or tab that sh
 setStep(S.region ? 1 : 1); showTab("why"); renderAll();
 
 /* test hooks (used by test.html only) */
-window.CC = {S, engine, calibrate, scan, classify, squareFeatures, explainLine, reviewFromEvals, tick, newGame,
+window.CC = {S, engine, setMyColor, detectBlackBottom, calibrate, scan, classify, squareFeatures, explainLine, reviewFromEvals, tick, newGame,
              endAndReview, calibrateNow, analyseLive, readScreenPosition, setRegion: r => { S.region = r; }};
 })();
