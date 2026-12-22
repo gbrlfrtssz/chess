@@ -67,12 +67,14 @@ function detectBlackBottom(feats) {
   for (let c = 0; c < 8; c++) for (const r of [0, 1]) { top += mean(feats[r * 8 + c]) - mean(feats[(r + 2) * 8 + c]); bottom += mean(feats[(7 - r) * 8 + c]) - mean(feats[(5 - r) * 8 + c]); }
   return top > bottom;                                   // brighter pieces on top = white at the top
 }
-function calibrate(feats, blackBottom) {
-  const g = placementGrid(START, blackBottom), bg = {L: new Float32Array(N * N), D: new Float32Array(N * N)}, cnt = {L: 0, D: 0};
-  for (let r = 2; r < 6; r++) for (let c = 0; c < 8; c++) {
+function calibrate(feats, blackBottom, placement = START) {   // any known position, not only the start
+  const g = placementGrid(placement, blackBottom), bg = {L: new Float32Array(N * N), D: new Float32Array(N * N)}, cnt = {L: 0, D: 0};
+  for (let r = 0; r < 8; r++) for (let c = 0; c < 8; c++) {
+    if (g[r][c] !== ".") continue;
     const k = sqKey(r, c), f = feats[r * 8 + c];
     for (let i = 0; i < f.length; i++) bg[k][i] += f[i]; cnt[k]++;
   }
+  if (!cnt.L || !cnt.D) return {ok: false, msg: "Not enough empty squares to learn the board colours."};
   for (const k of "LD") for (let i = 0; i < N * N; i++) bg[k][i] /= cnt[k];
   const tpl = {}, n = {}; let maxEmpty = 0, minPiece = 1e9;
   for (let r = 0; r < 8; r++) for (let c = 0; c < 8; c++) {
@@ -85,9 +87,9 @@ function calibrate(feats, blackBottom) {
   }
   const ok = minPiece > maxEmpty * 1.3;
   const bgSq = new Array(64).fill(null);                // each empty square's own look, learned over time
-  for (let r = 2; r < 6; r++) for (let c = 0; c < 8; c++) bgSq[r * 8 + c] = Float32Array.from(feats[r * 8 + c]);
+  for (let r = 0; r < 8; r++) for (let c = 0; c < 8; c++) if (g[r][c] === ".") bgSq[r * 8 + c] = Float32Array.from(feats[r * 8 + c]);
   return {ok, bg, bgSq, tpl, thr: (maxEmpty + minPiece) / 2, blackBottom,
-          msg: ok ? "Calibrated" : "Pieces and empty squares look too alike. Is the board in the starting position, and is the blue square tight around the 64 squares?"};
+          msg: ok ? "Calibrated" : "Pieces and empty squares look too alike. Is the blue square tight around the 64 squares?"};
 }
 function pieceScore(cal, v, sym, r, c) {               // similarity of a square to a piece
   const own = cal.tpl[sym + "|" + sqKey(r, c)];
@@ -135,6 +137,121 @@ function classify(sc, cal) {                            // full position guess (
     g[r].push(best);
   }}
   return gridToPlacement(g, cal.blackBottom);
+}
+/* ---------- reading any position (mid-game) ----------
+ * The neural network (recognizer.js) gives 13 probabilities per square. On top of that:
+ * squares that look identical on screen (same piece, same square colour) must get the same
+ * piece, each side has exactly one king, and pawns never stand on the first or last row. */
+const LAB = "1KQRBNPkqrbnp";
+function gridFromProbs(probs, feats) {
+  const P = probs.map((p, i) => { const q = Array.from(p), r = Math.floor(i / 8);
+    if (r === 0 || r === 7) q[6] = q[12] = 0;                       // no pawns on the edge rows
+    return q; });
+  const occ = P.map(q => q[0] < 0.5);
+  // background of each square colour from the empty squares, to compare piece shapes
+  const bg = {L: new Float32Array(N * N), D: new Float32Array(N * N)}, cnt = {L: 0, D: 0};
+  P.forEach((q, i) => { if (occ[i]) return; const k = sqKey(Math.floor(i / 8), i % 8); feats[i].forEach((x, j) => bg[k][j] += x); cnt[k]++; });
+  for (const k of "LD") if (cnt[k]) bg[k] = bg[k].map(x => x / cnt[k]);
+  const vec = feats.map((f, i) => cnt.L && cnt.D ? centred(f, bg[sqKey(Math.floor(i / 8), i % 8)]).v : null);
+  const g = new Array(64).fill(".");
+  // piece colour from brightness: the pixels that differ from the empty square, split into a light and a dark group
+  const tone = new Array(64).fill(null);
+  if (vec[0]) for (let i = 0; i < 64; i++) if (occ[i]) {
+    const f = feats[i], b = bg[sqKey(Math.floor(i / 8), i % 8)]; let s = 0, n = 0;
+    for (let j = 0; j < f.length; j++) if (Math.abs(f[j] - b[j]) > 30) { s += f[j]; n++; }
+    if (n > f.length * 0.08) tone[i] = s / n;
+  }
+  const tones = tone.filter(x => x != null).sort((a, b) => a - b); let side = null;
+  if (tones.length >= 4) {                               // biggest gap in the sorted brightness = white/black split
+    let gap = 0, cut = 0; for (let k = 1; k < tones.length; k++) if (tones[k] - tones[k - 1] > gap) { gap = tones[k] - tones[k - 1]; cut = (tones[k] + tones[k - 1]) / 2; }
+    const lo = tones.filter(x => x < cut), hi = tones.filter(x => x >= cut);
+    const spread = a => a.length > 1 ? a[a.length - 1] - a[0] : 0;
+    if (lo.length && hi.length && gap > 25 && gap > 0.6 * Math.max(spread(lo), spread(hi))) side = i => tone[i] == null ? null : tone[i] >= cut ? "w" : "b";
+  }
+  const colourOk = (i, l) => !side || side(i) == null || (l < 7 ? "w" : "b") === side(i);
+  // kings first: the most king-like square of each colour
+  const kings = {};
+  for (const [lab, idx] of [["K", 1], ["k", 7]]) {
+    let best = -1, bp = -1; P.forEach((q, i) => { const v = q[idx] * (colourOk(i, idx) ? 1 : 0.05);
+      if (occ[i] && !Object.values(kings).includes(i) && v > bp) { bp = v; best = i; } });
+    if (best >= 0) { kings[lab] = best; g[best] = lab; }
+  }
+  // group look-alike squares (union-find), then label each group by its summed evidence,
+  // most certain groups first, with a penalty for more pieces of a kind than a normal game has
+  const par = [...Array(64).keys()], find = i => par[i] === i ? i : (par[i] = find(par[i]));
+  const free = [...Array(64).keys()].filter(i => occ[i] && g[i] === ".");
+  if (vec[0]) for (let a = 0; a < free.length; a++) for (let b = a + 1; b < free.length; b++) {
+    const i = free[a], j = free[b];
+    if (sqKey(Math.floor(i / 8), i % 8) === sqKey(Math.floor(j / 8), j % 8) && cosine(vec[i], vec[j]) > 0.95) par[find(i)] = find(j);
+  }
+  const groups = {}; free.forEach(i => (groups[find(i)] = groups[find(i)] || []).push(i));
+  const ev = members => { const e = new Array(13).fill(-1e9);
+    for (let l = 2; l < 13; l++) if (l !== 7) e[l] = members.reduce((a, i) => a + Math.log(P[i][l] + 1e-4) + (colourOk(i, l) ? 0 : -3), 0);
+    return e; };
+  const CAP = {Q: 1, R: 2, B: 2, N: 2, P: 8, q: 1, r: 2, b: 2, n: 2, p: 8}, used = {};
+  const order = Object.values(groups).map(m => { const e = ev(m), s = [...e].sort((a, b) => b - a); return {m, e, margin: s[0] - s[1]}; })
+    .sort((a, b) => b.margin - a.margin);
+  for (const {m, e} of order) {
+    let best = 2, bs = -1e18;
+    for (let l = 2; l < 13; l++) { if (l === 7) continue;
+      const over = Math.max(0, (used[LAB[l]] || 0) + m.length - CAP[LAB[l]]);
+      const s = e[l] - 6 * over; if (s > bs) { bs = s; best = l; } }
+    used[LAB[best]] = (used[LAB[best]] || 0) + m.length; m.forEach(i => g[i] = LAB[best]);
+  }
+  return [0, 1, 2, 3, 4, 5, 6, 7].map(r => g.slice(r * 8, r * 8 + 8));
+}
+/* Which side sits at the bottom? Pawns walk towards the enemy, so their rows give it away. */
+function guessBlackBottom(g) {
+  const rows = {w: [], b: []}, pawns = {w: [], b: []};
+  g.forEach((row, r) => row.forEach(s => { if (s === ".") return; const c = s === s.toUpperCase() ? "w" : "b";
+    rows[c].push(r); if (s.toLowerCase() === "p") pawns[c].push(r); }));
+  const avg = a => a.reduce((x, y) => x + y, 0) / (a.length || 1);
+  const use = pawns.w.length && pawns.b.length ? pawns : rows;
+  return avg(use.w) < avg(use.b);                      // white higher up the screen = black at the bottom
+}
+function castlingFrom(placement) {
+  const g = placementGrid(placement, false); let c = "";
+  if (g[7][4] === "K") { if (g[7][7] === "R") c += "K"; if (g[7][0] === "R") c += "Q"; }
+  if (g[0][4] === "k") { if (g[0][7] === "r") c += "k"; if (g[0][0] === "r") c += "q"; }
+  return c || "-";
+}
+/* Last-move highlight: most sites tint the from and to squares of the last move. */
+function edgeColours(src, reg) {                      // 12 small patches along each square's edges
+  wctx.drawImage(src, reg.x, reg.y, reg.size, reg.size, 0, 0, 8 * G, 8 * G);
+  const d = wctx.getImageData(0, 0, 8 * G, 8 * G).data, out = [];
+  const patch = (x0, y0) => { const s = [0, 0, 0]; for (let y = y0; y < y0 + 2; y++) for (let x = x0; x < x0 + 2; x++) { const i = (y * 8 * G + x) * 4; s[0] += d[i]; s[1] += d[i + 1]; s[2] += d[i + 2]; } return s.map(v => v / 4); };
+  const at = [Math.round(G * .3) - 1, Math.round(G * .5) - 1, Math.round(G * .7) - 1];
+  for (let r = 0; r < 8; r++) for (let c = 0; c < 8; c++) {
+    const X = c * G, Y = r * G, ps = [];
+    for (const t of at) ps.push(patch(X + t, Y + 1), patch(X + t, Y + G - 3), patch(X + 1, Y + t), patch(X + G - 3, Y + t));
+    out.push(ps);
+  }
+  return out;
+}
+function findLastMove(cols, g, blackBottom) {
+  const med = {};
+  for (const k of "LD") {                                // usual colour of each square colour
+    const cs = cols.filter((_, i) => sqKey(Math.floor(i / 8), i % 8) === k).flat();
+    med[k] = [0, 1, 2].map(j => cs.map(x => x[j]).sort((a, b) => a - b)[cs.length >> 1]);
+  }
+  const hi = [];                                         // tinted: almost all edge patches off-colour
+  cols.forEach((ps, i) => { const m = med[sqKey(Math.floor(i / 8), i % 8)];
+    if (ps.filter(p => Math.hypot(p[0] - m[0], p[1] - m[1], p[2] - m[2]) > 24).length >= 10) hi.push(i); });
+  if (hi.length !== 2) return null;
+  const cell = i => g[Math.floor(i / 8)][i % 8], full = hi.filter(i => cell(i) !== ".");
+  if (full.length !== 1) return null;
+  const to = full[0], from = hi.find(i => i !== to), p = cell(to);
+  const name = i => { const r = Math.floor(i / 8), c = i % 8; return blackBottom ? FILES[7 - c] + (r + 1) : FILES[c] + (8 - r); };
+  return {mover: p === p.toUpperCase() ? "w" : "b", piece: p.toLowerCase(), from: name(from), to: name(to)};
+}
+/* A position the engine can use: one king each, and the side that just moved is not in check. */
+function usableFen(fen) {
+  const c = new Chess(); if (!c.load(fen)) return null;
+  const b = fen.split(" ")[0];
+  if ((b.match(/K/g) || []).length !== 1 || (b.match(/k/g) || []).length !== 1) return null;
+  const f = fen.split(" "); f[1] = f[1] === "w" ? "b" : "w"; f[3] = "-";
+  const o = new Chess(); if (o.load(f.join(" ")) && o.in_check()) return null;
+  return c;
 }
 /* Which legal move (or pair of moves) explains the new occupancy? Ties (promotions,
  * captures by two different pieces) are broken by how much the changed squares look
@@ -363,7 +480,7 @@ async function share() {
   S.stream.getVideoTracks()[0].addEventListener("ended", stopShare);
   $("btnShare").textContent = "Stop sharing"; $("previewWrap").classList.add("live");
   setStep(2);
-  setStatus(S.region ? "Board area remembered. Set up the starting position and press Calibrate." : "Drag a square around the board in the preview.");
+  setStatus(S.region ? "Board area remembered. Press Calibrate (any position works, the start or mid-game)." : "Drag a square around the board in the preview.");
   clearInterval(S.timer); S.timer = setInterval(() => tick(), 250); renderPills();
 }
 function stopShare() {
@@ -392,13 +509,18 @@ const pl = () => S.game.fen().split(" ")[0];
 function observe(sc) {
   if (occCost(occOf(pl()), sc.p) < 0.6) { S.stableOcc = sc.occ; S.mismatch = 0; return; }   // nothing moved (a capture changes 1 square)
   let ms = matchMoves(S.game, sc, S.cal);
+  if ((!ms || ms.length > 1) && S.turnGuessed && !S.game.history().length) {   // side to move was a guess: try the other side
+    const f = S.game.fen().split(" "); f[1] = f[1] === "w" ? "b" : "w"; f[3] = "-";
+    const c = usableFen(f.join(" ")), m2 = c && matchMoves(c, sc, S.cal);
+    if (m2 && (!ms || m2.length === 1)) { S.game = c; ms = m2; S.turnGuessed = false; }
+  }
   if (!ms) { const fix = repairPromotion(sc); if (fix) { S.game = fix.game; ms = fix.moves; setStatus("Corrected an earlier promotion.", "ok"); } }
   if (!ms) {
     if (occCost(occOf(START), sc.p) < 1.2 && S.game.history().length) { newGame(); setStatus("Pieces back on the starting squares: new game started."); S.stableOcc = sc.occ; return; }
     if (++S.mismatch === 1) setStatus("This change isn't a legal move from the current position. Undo, or use 'Read position from screen'.", "bad");
     return;
   }
-  S.stableOcc = sc.occ; S.mismatch = 0;
+  S.stableOcc = sc.occ; S.mismatch = 0; if (S.game.history().length) S.turnGuessed = false;
   for (const m of ms) S.game.move(m);
   learn(S.cal, S.lastFeats, pl());
   S.lastMove = ms[ms.length - 1]; S.lines = [];
@@ -430,7 +552,7 @@ function setMyColor(col) {
 const myTurn = () => S.game.turn() === S.myColor;
 const me = () => S.myColor === "w" ? "White" : "Black";
 function analyseLive() {
-  if (!S.training || S.finished || S.game.game_over()) { engine.stop(); S.lines = []; renderEngine(); return; }
+  if (!S.training || S.finished || S.game.game_over() || !usableFen(S.game.fen())) { engine.stop(); S.lines = []; renderEngine(); return; }
   S.lines = []; renderEngine();
   engine.analyse(S.game.fen(), {ms: +$("think").value * 1000, multipv: +$("mpv").value, live: true}, null);
 }
@@ -544,33 +666,100 @@ function showTab(t) { S.tab = t; document.querySelectorAll("[data-tab]").forEach
 
 /* ================= game controls ================= */
 function newGame() {
-  S.game = new Chess(); S.finished = false; S.lastMove = null; S.lines = [];
+  S.game = new Chess(); S.turnGuessed = false; S.finished = false; S.lastMove = null; S.lines = [];
   S.stableOcc = occOf(START); S.gameId = Date.now(); S.tracking = true; S.mismatch = 0;
   engine.stop(); $("review").innerHTML = ""; setStep(3);
   setStatus(S.cal ? "New game - make your moves on the board." : "New game. Calibrate first so moves can be read.");
   renderAll(); analyseLive();
 }
-function readScreenPosition() {
-  if (!S.lastScan) { setStatus("No clear view of the board yet.", "bad"); return; }
-  const placement = classify(S.lastScan, S.cal), turn = $("turn").value, fen = `${placement} ${turn} - - 0 1`;
-  const c = new Chess(); if (!c.load(fen)) { setStatus("That doesn't look like a legal position. Try again or load a FEN.", "bad"); return; }
-  S.game = c; S.finished = false; S.stableOcc = S.lastScan.occ; S.tracking = true; S.lastMove = null; S.mismatch = 0;
-  setStatus("Position read from the screen. Castling and en passant are unknown, so they are switched off.");
-  renderAll(); analyseLive();
-}
+function readScreenPosition() { calibrateNow(true); }
 function loadFen() {
   const c = new Chess(); if (!c.load($("fen").value.trim())) { setStatus("That FEN is not valid.", "bad"); return; }
   S.game = c; S.finished = false; S.stableOcc = occOf(pl()); S.lastMove = null; S.tracking = true; renderAll(); analyseLive();
 }
 function undo() { if (S.game.undo()) { S.stableOcc = occOf(pl()); S.lastMove = null; S.mismatch = 0; renderAll(); analyseLive(); } }
-function calibrateNow() {
+/* Calibrate from whatever is on the screen: the starting position or any position mid-game. */
+async function calibrateNow(forceRead) {
   if (!S.region || !S.frame.width) { setStatus("Share the screen and select the board first.", "bad"); return; }
-  const feats = squareFeatures(S.frame, S.region);
-  if (!$("flip").dataset.manual) { S.blackBottom = detectBlackBottom(feats); $("flip").checked = S.blackBottom; store.set("blackBottom", S.blackBottom); }
-  S.cal = calibrate(feats, S.blackBottom);
-  if (!S.cal.ok) { setStatus(S.cal.msg, "bad"); S.cal = null; renderPills(); return; }
-  setMyColor(S.blackBottom ? "b" : "w");
-  newGame(); setStatus(`Calibrated. You play ${me()} (the pieces at the bottom) - change it under “I play” if not.`, "ok");
+  if (S.reading) return;
+  const feats = squareFeatures(S.frame, S.region), cols = edgeColours(S.frame, S.region);
+  S.reading = true; $("btnCal").disabled = true; setStatus("Reading the pieces on the board…");
+  let probs = null;
+  try { probs = await Recognizer.recognise(S.frame, S.region); } catch (e) { console.warn(e); }
+  S.reading = false; $("btnCal").disabled = false;
+  const startOcc = [0, 1, 2, 3, 4, 5, 6, 7].map(r => r < 2 || r > 5 ? "11111111" : "00000000").join("");
+  const occ = probs ? probs.map(q => q[0] < 0.5 ? "1" : "0").join("") : null;
+  const atStart = occ && [...occ].filter((x, i) => x !== startOcc[i]).length <= 1;
+  if (!forceRead && (!probs || atStart)) {                       // starting position: the original, exact path
+    if (!$("flip").dataset.manual) { S.blackBottom = detectBlackBottom(feats); $("flip").checked = S.blackBottom; store.set("blackBottom", S.blackBottom); }
+    S.cal = calibrate(feats, S.blackBottom);
+    if (!S.cal.ok) { setStatus(probs ? S.cal.msg : "The piece reader could not load, so only the starting position works right now. " + S.cal.msg, "bad"); S.cal = null; renderPills(); return; }
+    setMyColor(S.blackBottom ? "b" : "w");
+    newGame(); setStatus(`Calibrated. You play ${me()} (the pieces at the bottom) - change it under “I play” if not.`, "ok");
+    return;
+  }
+  if (!probs) { setStatus("The piece reader could not load (check your connection and refresh). Until then, calibrate from the starting position.", "bad"); return; }
+  const g = gridFromProbs(probs, feats);
+  const bb = $("flip").dataset.manual ? S.blackBottom : guessBlackBottom(g);
+  S.blackBottom = bb; $("flip").checked = bb; store.set("blackBottom", bb);
+  const placement = gridToPlacement(g, bb);
+  const cal = calibrate(feats, bb, placement);
+  if (!cal.ok) { setStatus(cal.msg, "bad"); renderPills(); return; }
+  S.cal = cal; S.calFeats = feats;
+  setMyColor(bb ? "b" : "w");
+  // whose move? The last-move highlight says who just moved; otherwise assume it's yours.
+  const lm = findLastMove(cols, g, bb);
+  let turn = lm ? (lm.mover === "w" ? "b" : "w") : S.myColor, ep = "-";
+  if (lm && lm.piece === "p" && lm.from[0] === lm.to[0] && Math.abs(+lm.from[1] - +lm.to[1]) === 2) ep = lm.from[0] + (+lm.from[1] + +lm.to[1]) / 2;
+  let c = usableFen(`${placement} ${turn} ${castlingFrom(placement)} ${ep} 0 1`);
+  if (!c) { turn = turn === "w" ? "b" : "w"; c = usableFen(`${placement} ${turn} ${castlingFrom(placement)} - 0 1`); }
+  startFromPosition(c || new Chess(`${placement} ${turn} - - 0 1`), {guessedTurn: !lm});
+  const who = turn === "w" ? "White" : "Black";
+  if (!c) setStatus("Read the board, but the position isn't legal yet (check the kings). Click a square on the big board to fix a piece.", "bad");
+  else setStatus(`Read the position from the screen. You play ${me()}. ${who} to move` +
+    (lm ? " (from the last-move highlight)." : " (a guess: if it's the other side's move, just play on and it corrects itself).") +
+    " A piece wrong? Click its square on the big board.", "ok");
+}
+function startFromPosition(c, {guessedTurn = false} = {}) {
+  S.game = c; S.finished = false; S.lastMove = null; S.lines = []; S.mismatch = 0; S.turnGuessed = guessedTurn;
+  S.stableOcc = occOf(pl()); S.gameId = Date.now(); S.tracking = true;
+  engine.stop(); $("review").innerHTML = ""; setStep(3); renderAll(); analyseLive();
+}
+
+/* ---------- fixing a misread square by clicking the big board ---------- */
+function screenToSquare(r, c) { return S.blackBottom ? FILES[7 - c] + (r + 1) : FILES[c] + (8 - r); }
+function openPicker(r, c, el) {
+  closePicker();
+  const sq = screenToSquare(r, c), box = document.createElement("div"); box.id = "picker";
+  box.innerHTML = `<div class="muted small">Piece on ${sq}</div>` + ["KQRBNP", "kqrbnp"].map(set =>
+    `<div class="prow">${[...set].map(p => `<button data-p="${p}" class="pk ${p === p.toUpperCase() ? "w" : "b"}" title="${p === p.toUpperCase() ? "White" : "Black"} ${NAME[p.toLowerCase()]}">${GLYPH[p.toLowerCase()]}</button>`).join("")}</div>`).join("") +
+    `<div class="prow"><button data-p="." class="ghost wide">Empty</button></div>`;
+  box.onclick = e => { const b = e.target.closest("[data-p]"); if (b) { setSquare(r, c, b.dataset.p); closePicker(); } };
+  el.closest(".boardwrap").appendChild(box);
+  const q = el.offsetWidth; box.style.left = Math.min(c * q, el.closest(".boardwrap").offsetWidth - 190) + "px"; box.style.top = (r < 5 ? (r + 1) * q : Math.max(0, r * q - 150)) + "px";
+}
+function closePicker() { $("picker")?.remove(); }
+function setSquare(r, c, p) {
+  const g = placementGrid(pl(), S.blackBottom), was = g[r][c]; g[r][c] = p; let also = 0;
+  if (S.cal && S.lastFeats && p !== "." && was !== "." && !"kK".includes(p)) {   // same wrong piece elsewhere that looks identical: fix it too
+    const vi = centred(S.lastFeats[r * 8 + c], S.cal.bg[sqKey(r, c)]).v;
+    for (let rr = 0; rr < 8; rr++) for (let cc = 0; cc < 8; cc++) {
+      if ((rr === r && cc === c) || g[rr][cc] !== was || sqKey(rr, cc) !== sqKey(r, c)) continue;
+      if (cosine(vi, centred(S.lastFeats[rr * 8 + cc], S.cal.bg[sqKey(rr, cc)]).v) > 0.93) { g[rr][cc] = p; also++; }
+    }
+  }
+  const placement = gridToPlacement(g, S.blackBottom), f = S.game.fen().split(" ");
+  const keep = f[2] === "-" ? "" : f[2], now = castlingFrom(placement);
+  const cast = [...keep].filter(x => now.includes(x)).join("") || (S.game.history().length ? "-" : now);
+  let c2 = usableFen(`${placement} ${f[1]} ${cast} - 0 1`);
+  if (!c2) c2 = usableFen(`${placement} ${f[1] === "w" ? "b" : "w"} ${cast} - 0 1`);
+  if (S.cal && S.lastFeats && p !== ".") {                      // remember what this piece looks like
+    const {v} = centred(S.lastFeats[r * 8 + c], S.cal.bg[sqKey(r, c)]); S.cal.tpl[p + "|" + sqKey(r, c)] = v;
+  }
+  if (!c2) { const x = new Chess(); x.load(`${placement} ${f[1]} - - 0 1`); S.game = x; S.stableOcc = occOf(pl()); renderAll(); engine.stop();
+    setStatus("Fixed. The position still isn't legal (each side needs exactly one king, and the side that just moved can't be in check).", "bad"); return; }
+  startFromPosition(c2, {guessedTurn: S.turnGuessed});
+  setStatus(also ? `Fixed, plus ${also} more square${also > 1 ? "s" : ""} with the same piece.` : "Square fixed.", "ok");
 }
 
 /* ================= review & saved games ================= */
@@ -643,7 +832,7 @@ pv.addEventListener("pointermove", e => {
 });
 pv.addEventListener("pointerup", () => {
   if (S.drag && S.drag.size > 40) { S.region = S.drag; store.set("region", S.region); S.cal = null; setStep(2);
-    setStatus("Board area set. Put the pieces in the starting position and press Calibrate."); }
+    setStatus("Board area set. Press Calibrate: it reads the start or any position mid-game."); }
   S.p0 = null; S.drag = null; drawPreview(); renderPills();
 });
 function nudge(dx, dy, ds) { if (!S.region) return; S.region = {x: S.region.x + dx, y: S.region.y + dy, size: Math.max(40, S.region.size + ds)};
@@ -651,7 +840,13 @@ function nudge(dx, dy, ds) { if (!S.region) return; S.region = {x: S.region.x + 
 
 /* ================= wiring ================= */
 $("btnShare").onclick = () => S.stream ? stopShare() : share();
-$("btnCal").onclick = calibrateNow;
+$("btnCal").onclick = () => calibrateNow(false);
+$("board").addEventListener("click", e => {
+  const sq = e.target.closest(".sq"); if (!sq || S.finished) return;
+  const i = [...$("board").children].indexOf(sq); openPicker(Math.floor(i / 8), i % 8, sq);
+});
+document.addEventListener("pointerdown", e => { if (!e.target.closest("#picker, #board")) closePicker(); });
+document.addEventListener("keydown", e => { if (e.key === "Escape") closePicker(); });
 $("btnNew").onclick = newGame;
 $("btnScreenPos").onclick = readScreenPosition;
 $("btnFen").onclick = loadFen;

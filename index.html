@@ -78,9 +78,12 @@ input[type=checkbox]{width:17px;height:17px;accent-color:var(--acc)}
 #evalTxt{position:absolute;left:0;right:0;bottom:6px;text-align:center;font-size:10px;font-weight:700;color:#0b0d12;z-index:1}
 #evalbar.idle #evalFill{background:#2a2f3b}
 .boardwrap{position:relative;flex:1;aspect-ratio:1;border-radius:12px;overflow:hidden;box-shadow:0 20px 60px rgba(0,0,0,.45),0 0 0 1px rgba(255,255,255,.05)}
+#picker{position:absolute;z-index:5;width:186px;padding:8px;border-radius:12px;background:var(--card,#1b1f2a);border:1px solid var(--line,#333);box-shadow:0 10px 30px rgba(0,0,0,.45);display:grid;gap:6px}
+#picker .prow{display:grid;grid-template-columns:repeat(6,1fr);gap:4px}#picker .prow:last-child{grid-template-columns:1fr}
+#picker button.pk{font-family:inherit;font-size:26px;padding:0;line-height:1;min-height:36px}#picker button.pk.w{color:#fff;-webkit-text-stroke:.6px #111;background:#6b7385}#picker button.pk.b{color:#111;background:#d9dce3}
 #board{display:grid;grid-template-columns:repeat(8,1fr);width:100%;height:100%}
 .sq{position:relative;display:grid;place-items:center;container-type:size}
-.sq.l{background:var(--l)}.sq.d{background:var(--d)}
+.sq{cursor:pointer}.sq.l{background:var(--l)}.sq.d{background:var(--d)}
 .sq.lm::after{content:"";position:absolute;inset:0;background:rgba(255,213,79,.42)}
 .pc{position:relative;z-index:1;font-size:78cqh;line-height:1;transform:translateY(2%);user-select:none}
 .pc.w{color:#fff;-webkit-text-stroke:1.3cqh #1c1c1c;text-shadow:0 3cqh 4cqh rgba(0,0,0,.28)}
@@ -146,7 +149,7 @@ ol.rv li{padding:4px 8px;border-radius:7px}.rv .num{color:var(--mut)}
         <b>Share your screen</b><p>Pick the window or tab that shows the board.</p>
         <button id="btnShare" class="pri wide">Share screen</button></div></div>
       <div class="step" data-step="2"><div class="dot">2</div><div>
-        <b>Mark the board</b><p>Drag a square around the 64 squares, then calibrate with the pieces in the starting position.</p>
+        <b>Mark the board</b><p>Drag a square around the 64 squares, then calibrate. It works from the starting position or in the middle of a game.</p>
         <div id="previewWrap"><canvas id="preview" aria-label="Screen preview: drag to select the board"></canvas><div class="ph">Preview appears here</div></div>
         <div class="zoomrow">
           <div id="zoomWrap"><canvas id="zoom" aria-label="Close-up of the selected board: grid lines should sit on the square edges"></canvas></div>
@@ -160,7 +163,7 @@ ol.rv li{padding:4px 8px;border-radius:7px}.rv .num{color:var(--mut)}
         <p class="muted small" style="margin:6px 0 0">Calibrating detects which side is at the bottom and sets this for you.</p>
         <button id="btnCal" class="pri wide" style="margin-top:10px">Calibrate</button></div></div>
       <div class="step" data-step="3"><div class="dot">3</div><div>
-        <b>Play</b><p>Moves are read automatically. Put the pieces back on the start squares to begin a new game.</p>
+        <b>Play</b><p>Moves are read automatically. A piece read wrong? Click its square on the big board. Put the pieces back on the start squares to begin a new game.</p>
         <div class="row"><button id="btnNew">New game</button><button id="btnUndo">Undo move</button></div></div></div>
     </section>
     <p id="status" role="status"></p>
@@ -206,6 +209,7 @@ ol.rv li{padding:4px 8px;border-radius:7px}.rv .num{color:var(--mut)}
   </aside>
 </main>
 <script src="chess.js"></script>
+<script src="recognizer.js"></script>
 <script src="app.js"></script>
 </body>
 </html>
