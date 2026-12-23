@@ -904,16 +904,18 @@ function renderSaved() {
     <div class="row"><button class="ghost" data-load="${g.id}">Open</button><button class="ghost" data-copy="${g.id}">Copy PGN</button><button class="ghost" data-del="${g.id}">Delete</button></div></li>`).join("")
     : `<li class="muted">Games are saved here automatically, in this browser only.</li>`;
 }
+function openSaved(g) { const c = new Chess(); c.load_pgn(g.pgn);
+    S.game = c; S.gameId = g.id; S.finished = true; S.tracking = false; S.training = false; $("training").checked = false;
+    S.lastMove = null; S.rv = null; $("review").innerHTML = "";
+    if (g.analysis) { buildReview(c, g.analysis); S.rvPly = 0; showTab("review"); showReview(); setStatus("Saved game opened. Go through it with ◀ ▶.", "ok"); renderAll(); }
+    else { setStatus("Saved game opened. Press “End game & review” to analyse it."); renderAll(); } }
 $("saved").addEventListener("click", async e => {
   const b = e.target.closest("button"); if (!b) return;
   const games = store.get("games", []), g = games.find(x => x.id === +(b.dataset.copy || b.dataset.load || b.dataset.del));
   if (!g) return;
   if (b.dataset.copy) { try { await navigator.clipboard.writeText(g.pgn); setStatus("PGN copied.", "ok"); } catch { setStatus("The browser blocked copying.", "bad"); } }
   if (b.dataset.del) { store.set("games", games.filter(x => x.id !== g.id)); renderSaved(); }
-  if (b.dataset.load) { const c = new Chess(); c.load_pgn(g.pgn); S.game = c; S.gameId = g.id; S.finished = true; S.tracking = false; S.training = false; $("training").checked = false;
-    S.lastMove = null; S.rv = null; $("review").innerHTML = "";
-    if (g.analysis) { buildReview(c, g.analysis); S.rvPly = 0; showTab("review"); showReview(); setStatus("Saved game opened. Go through it with ◀ ▶.", "ok"); renderAll(); }
-    else { setStatus("Saved game opened. Press “End game & review” to analyse it."); renderAll(); } }
+  if (b.dataset.load) openSaved(g);
 });
 
 /* ================= board-area selection ================= */
@@ -957,7 +959,7 @@ $("btnExample").onclick = () => {
   const games = store.get("games", []);
   if (!games.some(g => g.id === 1)) { const c = new Chess(); c.load_pgn(EXAMPLE.pgn);
     store.set("games", [...games, {id: 1, date: "Example game", pgn: EXAMPLE.pgn, moves: c.history().length, review: null, analysis: EXAMPLE.analysis}]); }
-  renderSaved(); document.querySelector('#saved [data-load="1"]').click();
+  renderSaved(); openSaved({id: 1, pgn: EXAMPLE.pgn, analysis: EXAMPLE.analysis});
 };
 $("review").addEventListener("click", e => {
   const b = e.target.closest("[data-go]"), gph = e.target.closest("#egraph");
