@@ -332,7 +332,10 @@ function explainLine(fen, line, top, rank) {
   if (mv.captured) {
     const defenders = attackers(b0, tr, tc, opp(me)).filter(a => !(a.r === tr && a.c === tc));
     const gain = VAL[mv.captured] - VAL[mv.piece];
+    const support = attackers(b1, tr, tc, me).filter(a => !(a.r === tr && a.c === tc));
+    const onlyKing = defenders.length && defenders.every(d => b0[d.r][d.c].type === "k");
     if (!defenders.length) why.push(["good", `Takes a free ${NAME[mv.captured]} on ${mv.to} - nothing defends it.`]);
+    else if (onlyKing && support.length) why.push(["good", `Takes the ${NAME[mv.captured]} on ${mv.to}, and the king can't take back because ${mv.to} is protected.`]);
     else if (gain > 0) why.push(["good", `Wins material: your ${piece} takes a ${NAME[mv.captured]} worth more.`]);
     else if (gain === 0) why.push(["", `Trades ${piece} for ${NAME[mv.captured]}.`]);
     else why.push(["", `Gives up the ${piece} for a ${NAME[mv.captured]} - the engine sees enough in return.`]);
@@ -466,7 +469,11 @@ const engine = new Engine((req, lines) => { if (req.live) { S.lines = lines; ren
 
 function setStatus(t, kind) { const el = $("status"); el.textContent = t; el.dataset.kind = kind || ""; }
 function setStep(n) { S.step = n; document.querySelectorAll(".step").forEach(e => e.classList.toggle("on", +e.dataset.step <= n)); renderPills(); }
-function renderPills() {
+function renderFold() {                                  // once calibrated and playing, hide the board-area tools
+  const fold = !!S.cal && S.step >= 3 && !S.showArea, st = document.querySelector('.step[data-step="2"]');
+  st.classList.toggle("folded", fold); $("btnArea").hidden = !(S.cal && S.step >= 3); $("btnArea").textContent = fold ? "Show board area" : "Hide";
+}
+function renderPills() { renderFold();
   $("pillShare").dataset.on = !!S.stream; $("pillCal").dataset.on = !!S.cal; $("pillTrack").dataset.on = S.tracking && !S.finished;
   $("pillEngine").dataset.on = S.training;
 }
@@ -587,8 +594,10 @@ function drawZoom(r) {                                 // square close-up of the
   $("zoomWrap").classList.add("live");
 }
 const ARROW_COL = ["#5b8cff", "#34d399", "#fbbf24"];
+const reviewing = () => !!(S.rv && S.finished && S.tab === "review");
 function renderBoard() {
-  const g = placementGrid(pl(), S.blackBottom), lm = S.lastMove; let h = "";
+  const R = reviewing(), u = R && S.rvPly > 0 ? S.rv.ucis[S.rvPly - 1] : null;
+  const g = placementGrid(R ? S.rv.fens[S.rvPly].split(" ")[0] : pl(), S.blackBottom), lm = R ? (u && {from: u.slice(0, 2), to: u.slice(2, 4)}) : S.lastMove; let h = "";
   for (let r = 0; r < 8; r++) for (let c = 0; c < 8; c++) {
     const file = FILES[S.blackBottom ? 7 - c : c], rank = S.blackBottom ? r + 1 : 8 - r, sq = file + rank, p = g[r][c];
     const cls = ["sq", isLight(r, c) ? "l" : "d", lm && (lm.from === sq || lm.to === sq) ? "lm" : ""].join(" ");
@@ -600,6 +609,7 @@ function renderBoard() {
 function sqXY(s) { const f = FILES.indexOf(s[0]), r = +s[1] - 1; return S.blackBottom ? [7 - f + .5, r + .5] : [f + .5, 7 - r + .5]; }
 function renderArrows() {
   const svg = $("arrows");
+  if (reviewing()) { svg.innerHTML = reviewArrows(); return; }
   if (!S.training || !S.lines.length || !myTurn()) { svg.innerHTML = ""; return; }
   let h = ""; const seen = new Set();
   S.lines.slice(0, 3).forEach((l, i) => {
@@ -619,6 +629,10 @@ function arrowHead(x1, y1, x2, y2, w) {
 }
 function renderEvalBar() {
   const bar = $("evalFill"), txt = $("evalTxt");
+  if (reviewing()) { const w = S.rv.evals[S.rvPly]; $("evalbar").classList.remove("idle");
+    const pct = winPct(capped(w.cp, w.mate)), mine = S.myColor === "w" ? pct : 100 - pct; bar.style.height = mine + "%"; bar.dataset.side = S.myColor;
+    const v = S.myColor === "w" ? w : {cp: w.cp == null ? null : -w.cp, mate: w.mate == null ? null : -w.mate};
+    txt.textContent = v.mate != null ? (v.mate > 0 ? "M" : v.mate < 0 ? "-M" : "#") + Math.abs(v.mate || 0) : (v.cp >= 0 ? "+" : "") + (v.cp / 100).toFixed(1); return; }
   if (!S.training || !S.lines.length) { bar.style.height = "50%"; txt.textContent = ""; $("evalbar").classList.add("idle"); return; }
   $("evalbar").classList.remove("idle");
   const w = whitePov(S.lines[0], S.game.fen()), cp = capped(w.cp, w.mate), pct = winPct(cp);
@@ -652,6 +666,14 @@ function renderEngine() {
     }).join("") + `<p class="muted small">Scores are from your side: + is good for you.</p>`;
 }
 function renderMoves() {
+  if (reviewing()) {
+    const sym = {inaccuracy: "?!", mistake: "?", blunder: "??"}; let t = `<span class="mv rvj${S.rvPly === 0 ? " cur" : ""}" data-ply="0">Start</span>`;
+    S.rv.moves.forEach(m => { t += `<span class="mv rvj ${m.label}${S.rvPly === m.ply ? " cur" : ""}" data-ply="${m.ply}">${m.mover === "w" ? `<i>${Math.ceil(m.ply / 2)}.</i>` : ""}${esc(m.san)}${sym[m.label] || ""}</span>`; });
+    $("moves").innerHTML = t; $("moves").querySelector(".cur")?.scrollIntoView({block: "nearest", inline: "center"});
+    $("legend").innerHTML = `· <b style="color:#5b8cff">blue</b> better move, <b style="color:#f87171">red</b> the reply that punishes it`;
+    const n = S.rv.moves.length; $("turnTxt").textContent = S.rvPly ? `Move ${S.rvPly} of ${n}` : `Start · ${n} moves`; return;
+  }
+  $("legend").innerHTML = `· arrows: <b style="color:#5b8cff">1</b> best, <b style="color:#34d399">2</b>, <b style="color:#fbbf24">3</b>`;
   const h = S.game.history(); let t = "";
   for (let i = 0; i < h.length; i += 2)
     t += `<span class="mv"><i>${i / 2 + 1}.</i>${esc(h[i])}${h[i + 1] ? " " + esc(h[i + 1]) : ""}</span>`;
@@ -662,11 +684,11 @@ function renderMoves() {
 }
 function renderAll() { renderBoard(); renderMoves(); renderEngine(); renderSaved(); renderPills(); }
 function showTab(t) { S.tab = t; document.querySelectorAll("[data-tab]").forEach(b => b.classList.toggle("on", b.dataset.tab === t));
-  document.querySelectorAll(".panel").forEach(p => p.hidden = p.id !== "panel-" + t); }
+  document.querySelectorAll(".panel").forEach(p => p.hidden = p.id !== "panel-" + t); renderBoard(); renderMoves(); renderEvalBar(); }
 
 /* ================= game controls ================= */
 function newGame() {
-  S.game = new Chess(); S.turnGuessed = false; S.finished = false; S.lastMove = null; S.lines = [];
+  S.game = new Chess(); S.turnGuessed = false; S.rv = null; S.finished = false; S.lastMove = null; S.lines = [];
   S.stableOcc = occOf(START); S.gameId = Date.now(); S.tracking = true; S.mismatch = 0;
   engine.stop(); $("review").innerHTML = ""; setStep(3);
   setStatus(S.cal ? "New game - make your moves on the board." : "New game. Calibrate first so moves can be read.");
@@ -721,7 +743,7 @@ async function calibrateNow(forceRead) {
     " A piece wrong? Click its square on the big board.", "ok");
 }
 function startFromPosition(c, {guessedTurn = false} = {}) {
-  S.game = c; S.finished = false; S.lastMove = null; S.lines = []; S.mismatch = 0; S.turnGuessed = guessedTurn;
+  S.game = c; S.finished = false; S.lastMove = null; S.lines = []; S.mismatch = 0; S.turnGuessed = guessedTurn; S.rv = null;
   S.stableOcc = occOf(pl()); S.gameId = Date.now(); S.tracking = true;
   engine.stop(); $("review").innerHTML = ""; setStep(3); renderAll(); analyseLive();
 }
@@ -765,37 +787,115 @@ function setSquare(r, c, p) {
 /* ================= review & saved games ================= */
 async function endAndReview() {
   if (!S.game.history().length) { setStatus("No moves to review yet.", "bad"); return; }
-  S.finished = true; S.training = false; $("training").checked = false; engine.stop(); renderAll(); showTab("review");
+  S.rv = null; S.finished = true; S.training = false; $("training").checked = false; engine.stop(); renderAll(); showTab("review");
   const hist = S.game.history({verbose: true}), c = new Chess();
   c.load(S.game.header().FEN || new Chess().fen());
   const fens = [c.fen()], sans = [], ucis = [];
   for (const m of hist) { c.move(m); fens.push(c.fen()); sans.push(m.san); ucis.push(m.from + m.to + (m.promotion || "")); }
-  const evals = [], bests = [], ms = +$("reviewMs").value;
+  const evals = [], bests = [], pvs = [], ms = +$("reviewMs").value;
   $("review").innerHTML = `<div class="empty"><div class="prog"><div id="rpBar"></div></div><p class="muted">Reviewing <span id="rp">0</span> of ${fens.length} positions…</p></div>`;
   for (let i = 0; i < fens.length; i++) {
     const ch = new Chess(fens[i]), t = terminalEval(ch);
-    if (t) { evals.push(t); bests.push(null); }
-    else { const r = await engine.analyseKeep(fens[i], {ms, multipv: 1}); evals.push(whitePov(r.lines[0], fens[i])); bests.push(r.best); }
+    if (t) { evals.push(t); bests.push(null); pvs.push([]); }
+    else { const r = await engine.analyseKeep(fens[i], {ms, multipv: 1}); evals.push(whitePov(r.lines[0], fens[i])); bests.push(r.best); pvs.push((r.lines[0]?.pv || []).slice(0, 10)); }
     const rp = $("rp"); if (rp) { rp.textContent = i + 1; $("rpBar").style.width = (100 * (i + 1) / fens.length) + "%"; }
   }
-  const rv = reviewFromEvals(sans, ucis, fens, evals, bests);
-  rv.bestSan = bests.map((b, i) => { if (!b) return null; const x = new Chess(fens[i]).move({from: b.slice(0, 2), to: b.slice(2, 4), promotion: b[4]}); return x ? x.san : null; });
+  const data = {evals, bests, pvs};
+  const rv = buildReview(S.game, data); S.rvPly = 0;
   S.lastReview = rv; showReview(rv); saveCurrent(rv); renderPills();
 }
-function showReview(rv) {
-  const side = (n, s) => s.accuracy == null ? "" : `<div class="acc"><div><b>${n}</b><span class="muted"> · avg loss ${s.acpl.toFixed(0)} cp</span></div>
+/* ---------- review player: go through a finished game move by move ---------- */
+function buildReview(game, data) {
+  const hist = game.history({verbose: true}), c = new Chess();
+  c.load(game.header().FEN || new Chess().fen());
+  const fens = [c.fen()], sans = [], ucis = [];
+  for (const m of hist) { c.move(m); fens.push(c.fen()); sans.push(m.san); ucis.push(m.from + m.to + (m.promotion || "")); }
+  const rv = reviewFromEvals(sans, ucis, fens, data.evals, data.bests);
+  rv.bestSan = data.bests.map((b, i) => { if (!b) return null; const x = new Chess(fens[i]).move({from: b.slice(0, 2), to: b.slice(2, 4), promotion: b[4]}); return x ? x.san : null; });
+  Object.assign(rv, {fens, sans, ucis, evals: data.evals, bests: data.bests, pvs: data.pvs || data.bests.map(b => b ? [b] : []), data});
+  S.rv = rv; S.finished = true; S.tracking = false;
+  return rv;
+}
+const LABEL_TXT = {best: ["Best move", "Exactly what the engine wanted."], good: ["Good move", "Close to the best, nothing lost."],
+  inaccuracy: ["Inaccuracy", "Not terrible, but there was something better."], mistake: ["Mistake", "This gave away a good part of the advantage."],
+  blunder: ["Blunder", "A big error: it throws away a lot."]};
+const stmLine = (fen, pv, w) => { const s = fen.split(" ")[1] === "w" ? 1 : -1;      // engine line from the mover's side
+  return {pv, cp: w.cp == null ? null : w.cp * s, mate: w.mate == null ? null : w.mate * s}; };
+function reviewArrows() {
+  const i = S.rvPly, rv = S.rv; if (!i) return "";
+  const m = rv.moves[i - 1], best = rv.bests[i - 1], threat = ["inaccuracy", "mistake", "blunder"].includes(m.label) ? rv.pvs[i]?.[0] : null;
+  const arrow = (u, col, w, dash) => { const [x1, y1] = sqXY(u.slice(0, 2)), [x2, y2] = sqXY(u.slice(2, 4)), len = Math.hypot(x2 - x1, y2 - y1);
+    const ex = x2 - (x2 - x1) / len * .32, ey = y2 - (y2 - y1) / len * .32;
+    return `<g opacity=".88"><line x1="${x1}" y1="${y1}" x2="${ex}" y2="${ey}" stroke="${col}" stroke-width="${w}" stroke-linecap="round"${dash ? ' stroke-dasharray=".25 .18"' : ""}/><polygon points="${arrowHead(x1, y1, x2, y2, w)}" fill="${col}"/></g>`; };
+  let h = "";
+  if (best && best !== rv.ucis[i - 1] && m.label !== "good") h += arrow(best, "#5b8cff", .17);
+  if (threat) h += arrow(threat, "#f87171", .13, true);
+  return h;
+}
+function showReview() {
+  const rv = S.rv; if (!rv) return;
+  const side = (n, s) => s.accuracy == null ? "" : `<div class="acc"><div><b>${n}</b></div>
     <div class="accnum">${s.accuracy.toFixed(0)}<small>%</small></div><div class="chips"><span class="ina">${s.c.inaccuracy} ?!</span><span class="mis">${s.c.mistake} ?</span><span class="blu">${s.c.blunder} ??</span></div></div>`;
-  const sym = {inaccuracy: "?!", mistake: "?", blunder: "??"};
   const lab = c => (c === "w" ? "White" : "Black") + (c === S.myColor ? " (you)" : "");
-  $("review").innerHTML = `<div class="accs">${side(lab("w"), rv.side.w)}${side(lab("b"), rv.side.b)}</div><ol class="rv">` +
-    rv.moves.map(m => `<li class="${m.label}"><span class="num">${Math.ceil(m.ply / 2)}${m.mover === "w" ? "." : "…"}</span> <b>${esc(m.san)}${sym[m.label] || ""}</b>` +
-      (sym[m.label] ? ` <span class="muted">best ${esc(rv.bestSan[m.ply - 1] || "?")} · −${m.loss} cp</span>` : "") + "</li>").join("") + "</ol>";
+  const n = rv.moves.length, i = S.rvPly;
+  $("review").innerHTML = `<div class="accs">${side(lab("w"), rv.side.w)}${side(lab("b"), rv.side.b)}</div>${evalGraph()}
+    <div class="rvnav"><button data-go="first" title="Start (Home)">⏮</button><button data-go="prev" title="Previous (←)">◀</button>
+      <span class="rvpos">${i ? `Move ${i} / ${n}` : `Start / ${n}`}</span><button data-go="next" title="Next (→)" class="pri">▶</button><button data-go="last" title="End (End)">⏭</button></div>
+    <div class="rvjump">${["mistake", "blunder"].some(l => rv.moves.some(m => m.label === l && m.mover === S.myColor)) ? `<button class="ghost" data-go="mine">Next mistake of mine</button>` : ""}<button class="ghost" data-go="any">Next mistake (any side)</button></div>
+    <div id="rvcard">${moveCard(i)}</div><p class="muted small">Use ← → on the keyboard, or click a move under the board.</p>`;
+  renderBoard(); renderMoves(); renderEvalBar();
+}
+function evalGraph() {
+  const rv = S.rv, n = rv.evals.length - 1; if (n < 1) return "";
+  const W = 300, H = 64, y = e => { const p = winPct(capped(e.cp, e.mate)); return H - (S.myColor === "w" ? p : 100 - p) / 100 * H; };
+  const pts = rv.evals.map((e, k) => `${(k / n * W).toFixed(1)},${y(e).toFixed(1)}`).join(" ");
+  const dots = rv.moves.filter(m => ["mistake", "blunder"].includes(m.label)).map(m =>
+    `<circle cx="${(m.ply / n * W).toFixed(1)}" cy="${y(rv.evals[m.ply]).toFixed(1)}" r="3" class="${m.label}"/>`).join("");
+  return `<svg id="egraph" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-label="Evaluation through the game: click to jump">
+    <polygon points="0,${H} ${pts} ${W},${H}" class="area"/><line x1="0" y1="${H / 2}" x2="${W}" y2="${H / 2}" class="mid"/>
+    <line x1="${S.rvPly / n * W}" y1="0" x2="${S.rvPly / n * W}" y2="${H}" class="now"/>${dots}</svg>`;
+}
+function moveCard(i) {
+  const rv = S.rv;
+  if (!i) return `<article class="card mcard"><p><b>Starting position.</b></p><p class="muted">Press ▶ to go through the game. For every move you'll see how good it was, what the best move was and why.</p></article>`;
+  const m = rv.moves[i - 1], before = rv.fens[i - 1], after = rv.fens[i], [t, sub] = LABEL_TXT[m.label] || ["", ""];
+  const who = m.mover === S.myColor ? "You" : "Opponent", sym = {inaccuracy: "?!", mistake: "?", blunder: "??"}[m.label] || "";
+  const played = explainLine(before, {pv: [rv.ucis[i - 1]], cp: null, mate: null}, null, 0);
+  const theirs = c => c !== S.myColor;                  // explanations say "your"; for the opponent's moves say "their"
+  const fix = (b, c) => theirs(c) ? b.map(([k, x]) => [k, x.replace(/\byour\b/g, "their").replace(/\bYour\b/g, "Their")]) : b;
+  const li = b => `<ul>${b.map(([k, x]) => `<li class="${k}">${esc(x)}</li>`).join("")}</ul>`;
+  let h = `<article class="card mcard ${m.label}"><header><b class="san">${Math.ceil(i / 2)}${m.mover === "w" ? "." : "…"} ${esc(m.san)}${sym}</b>
+    <span class="tag ${m.label}">${t}</span></header><p class="muted small">${who} (${m.mover === "w" ? "White" : "Black"}) · ${esc(sub)}${m.loss >= 30 ? ` Lost about ${(m.loss / 100).toFixed(1)} pawns.` : ""}</p>
+    <h4>What this move does</h4>${li(fix(played.bullets, m.mover).filter(([k, x]) => !x.startsWith("A quiet")).length ? fix(played.bullets, m.mover).filter(([k, x]) => !x.startsWith("A quiet")) : [["", "A quiet move: no direct threat or capture."]])}`;
+  const best = rv.bests[i - 1];
+  if (best && best !== rv.ucis[i - 1] && m.label !== "good") {
+    const x = explainLine(before, stmLine(before, rv.pvs[i - 1]?.length ? rv.pvs[i - 1] : [best], rv.evals[i - 1]), null, 0);
+    h += `<h4><span class="key blue"></span>Better was ${esc(x.san)}</h4>${li(fix(x.bullets, m.mover))}${x.cont.length ? `<p class="cont"><span class="muted">Then</span> ${esc(x.cont.join(" "))}</p>` : ""}`;
+  }
+  if (["mistake", "blunder", "inaccuracy"].includes(m.label) && rv.pvs[i]?.length) {
+    const x = explainLine(after, stmLine(after, rv.pvs[i], rv.evals[i]), null, 0);
+    h += `<h4><span class="key red"></span>Why it hurts: the reply ${esc(x.san)}</h4>${li(fix(x.bullets, m.mover === "w" ? "b" : "w").filter(([k, y]) => !y.startsWith("A quiet")).length ? fix(x.bullets, m.mover === "w" ? "b" : "w").filter(([k, y]) => !y.startsWith("A quiet")) : [["", "Not a tactic: the position after it is simply better for the other side."]])}${x.cont.length ? `<p class="cont"><span class="muted">Then</span> ${esc(x.cont.join(" "))}</p>` : ""}`;
+  }
+  if (m.label === "best" || m.label === "good") {
+    const next = rv.moves[i]; if (next) h += `<p class="muted small">Next: ${next.mover === S.myColor ? "your" : "the opponent's"} move ${esc(next.san)}.</p>`;
+  }
+  return h + `</article>`;
+}
+function goPly(k) {
+  if (!S.rv) return; const n = S.rv.moves.length;
+  S.rvPly = Math.max(0, Math.min(n, k)); showReview();
+}
+function goMistake(mineOnly) {
+  const rv = S.rv; const m = rv.moves.find(x => x.ply > S.rvPly && ["mistake", "blunder"].includes(x.label) && (!mineOnly || x.mover === S.myColor))
+    || rv.moves.find(x => ["mistake", "blunder"].includes(x.label) && (!mineOnly || x.mover === S.myColor));
+  if (m) goPly(m.ply);
 }
 function saveCurrent(rv) {
   if (!S.game.history().length) return;
   const games = store.get("games", []), id = S.gameId || (S.gameId = Date.now());
   const g = {id, date: new Date(id).toLocaleString(), pgn: S.game.pgn(), moves: S.game.history().length,
-             review: rv ? {w: rv.side.w.accuracy, b: rv.side.b.accuracy} : games.find(x => x.id === id)?.review || null};
+             review: rv ? {w: rv.side.w.accuracy, b: rv.side.b.accuracy} : games.find(x => x.id === id)?.review || null,
+             analysis: rv ? rv.data : games.find(x => x.id === id)?.analysis || null};
   store.set("games", [g, ...games.filter(x => x.id !== id)].slice(0, 100)); renderSaved();
 }
 function renderSaved() {
@@ -811,7 +911,9 @@ $("saved").addEventListener("click", async e => {
   if (b.dataset.copy) { try { await navigator.clipboard.writeText(g.pgn); setStatus("PGN copied.", "ok"); } catch { setStatus("The browser blocked copying.", "bad"); } }
   if (b.dataset.del) { store.set("games", games.filter(x => x.id !== g.id)); renderSaved(); }
   if (b.dataset.load) { const c = new Chess(); c.load_pgn(g.pgn); S.game = c; S.gameId = g.id; S.finished = true; S.tracking = false; S.training = false; $("training").checked = false;
-    S.lastMove = null; $("review").innerHTML = ""; setStatus("Saved game opened. Press “End game & review” to review it."); renderAll(); }
+    S.lastMove = null; S.rv = null; $("review").innerHTML = "";
+    if (g.analysis) { buildReview(c, g.analysis); S.rvPly = 0; showTab("review"); showReview(); setStatus("Saved game opened. Go through it with ◀ ▶.", "ok"); renderAll(); }
+    else { setStatus("Saved game opened. Press “End game & review” to analyse it."); renderAll(); } }
 });
 
 /* ================= board-area selection ================= */
@@ -848,6 +950,27 @@ $("board").addEventListener("click", e => {
 document.addEventListener("pointerdown", e => { if (!e.target.closest("#picker, #board")) closePicker(); });
 document.addEventListener("keydown", e => { if (e.key === "Escape") closePicker(); });
 $("btnNew").onclick = newGame;
+$("btnArea").onclick = () => { S.showArea = !S.showArea; renderFold(); drawPreview(); };
+/* Example saved game (already analysed by Stockfish), so the review can be tried without playing first. */
+const EXAMPLE = {"pgn": "[White \"Example: White\"]\n[Black \"Example: Black\"]\n\n1. e4 e5 2. Nf3 Nc6 3. Bc4 Bc5 4. c3 Nf6 5. d4 exd4 6. cxd4 Bb4+ 7. Nc3 Nxe4 8. O-O Nxc3 9. bxc3 Bxc3 10. Qb3 d5 11. Bxd5 O-O 12. Bxf7+ Rxf7 13. Ng5 Bxa1 14. Nxf7 Qf6 15. Nh6+ Kh8 16. Qg8#", "analysis": {"evals": [{"cp": 63, "mate": null}, {"cp": -11, "mate": null}, {"cp": 78, "mate": null}, {"cp": 0, "mate": null}, {"cp": 85, "mate": null}, {"cp": -1, "mate": null}, {"cp": 49, "mate": null}, {"cp": -13, "mate": null}, {"cp": 62, "mate": null}, {"cp": -28, "mate": null}, {"cp": 42, "mate": null}, {"cp": 0, "mate": null}, {"cp": 40, "mate": null}, {"cp": -53, "mate": null}, {"cp": -16, "mate": null}, {"cp": -78, "mate": null}, {"cp": 48, "mate": null}, {"cp": 0, "mate": null}, {"cp": 92, "mate": null}, {"cp": 4, "mate": null}, {"cp": 136, "mate": null}, {"cp": 27, "mate": null}, {"cp": 73, "mate": null}, {"cp": 57, "mate": null}, {"cp": 76, "mate": null}, {"cp": 9, "mate": null}, {"cp": 972, "mate": null}, {"cp": 0, "mate": null}, {"cp": 2510, "mate": null}, {"cp": null, "mate": 14}, {"cp": null, "mate": 1}, {"cp": 1000, "mate": null}], "bests": ["e2e4", "e7e6", "g1f3", "d7d6", "f1b5", "g8f6", "c2c3", "g8f6", "d2d3", "e5d4", "e4e5", "c5b4", "c1d2", "f6e4", "e1g1", "b4c3", "b2c3", "d7d5", "c4f7", "d7d5", "b3c3", "e8g8", "d5f7", "f8f7", "f3g5", "c8e6", "b3f7", "c8e6", "f7h6", "g8f8", "b3g8", null], "pvs": [["e2e4", "e7e6", "d2d4", "d7d5", "e4d5", "e6d5", "g1f3", "g8f6", "f1d3", "c7c5"], ["e7e6", "bmc", "1.41638e-05"], ["g1f3", "d7d6", "d2d4", "e5d4", "f3d4", "g8f6", "b1c3", "f8e7", "f1e2", "e8g8"], ["d7d6", "d2d4", "e5d4", "f3d4", "g8f6", "b1c3", "f8e7", "f1d3", "e8g8", "e1g1"], ["f1b5", "c6d4", "f3d4", "e5d4", "e1g1", "c7c6", "b5e2", "d7d5", "d2d3", "f8d6"], ["g8f6", "d2d3", "f8e7", "e1g1", "d7d6", "a2a3", "e8g8", "h2h3", "h7h6", "b1c3"], ["c2c3", "g8f6", "d2d4", "e5d4", "e4e5", "d7d5", "c4b5", "f6e4", "c3d4", "c5b6"], ["g8f6", "d2d4", "e5d4", "e4e5", "d7d5", "c4b5", "f6e4", "c3d4", "c5b6", "c1e3"], ["d2d3", "d7d6", "h2h3", "e8g8", "e1g1", "a7a5", "f1e1", "f8e8", "b1a3", "c5a3"], ["e5d4", "e4e5", "d7d5", "c4e2", "f6e4", "c3d4", "c5b4", "c1d2", "e4d2", "b1d2"], ["e4e5", "d7d5", "c4b5", "f6e4", "c3d4", "c5b6", "c1e3", "e8g8", "e1g1", "f7f5"], ["c5b4", "c1d2", "bmc", "2.78541e-05"], ["c1d2", "f6e4", "bmc", "1.86128e-06"], ["f6e4", "bmc", "1.92456e-06"], ["e1g1", "b4c3", "b2c3", "d7d5", "d1c2", "e8g8", "c4d3", "f8e8", "f1e1", "c8f5"], ["b4c3", "bmc", "1.92456e-06"], ["b2c3", "d7d5", "bmc", "0.00389526"], ["d7d5", "c3b4", "bmc", "1.08004e-05"], ["c4f7", "bmc", "1.51261e-05"], ["d7d5", "c4d5", "e8g8", "d5f7", "f8f7", "f3g5", "c8e6", "b3c3", "f7f6", "g5e6"], ["b3c3", "d5c4", "d4d5", "c6e7", "c1b2", "f7f6", "c3c4", "d8d5", "c4c7", "c8e6"], ["e8g8", "d5f7", "f8f7", "f3g5", "c8e6", "b3c3", "f7f6", "g5e6", "f6e6", "c3c4"], ["d5f7", "bmc", "2.06246e-07"], ["f8f7", "f3g5", "c8e6", "b3c3", "f7f6", "g5e6", "f6e6", "c3c4", "d8e7", "a1b1"], ["f3g5", "c8e6", "b3c3", "f7f6", "g5e6", "f6e6", "c3c4", "d8e7", "a1b1", "e7f7"], ["c8e6", "b3c3", "f7f6", "g5e6", "f6e6", "c3c4", "d8e7", "c1e3", "e7f7", "a1b1"], ["b3f7", "bmc", "4.97499e-07"], ["c8e6", "b3e6", "d8e8", "f7h6", "g8h8", "h6f7", "bmc", "0.00263899"], ["f7h6", "g8f8", "bmc", "2.06246e-07"], ["g8f8", "c1a3", "c6b4", "a3b4", "c7c5", "b4c5", "f8e8", "f1e1", "e8d7", "b3d5"], ["b3g8", "bmc", "7.93978e-37"], []]}};
+$("btnExample").onclick = () => {
+  const games = store.get("games", []);
+  if (!games.some(g => g.id === 1)) { const c = new Chess(); c.load_pgn(EXAMPLE.pgn);
+    store.set("games", [...games, {id: 1, date: "Example game", pgn: EXAMPLE.pgn, moves: c.history().length, review: null, analysis: EXAMPLE.analysis}]); }
+  renderSaved(); document.querySelector('#saved [data-load="1"]').click();
+};
+$("review").addEventListener("click", e => {
+  const b = e.target.closest("[data-go]"), gph = e.target.closest("#egraph");
+  if (b) { const g = b.dataset.go, n = S.rv.moves.length;
+    if (g === "mine" || g === "any") goMistake(g === "mine"); else goPly(g === "first" ? 0 : g === "last" ? n : S.rvPly + (g === "next" ? 1 : -1)); }
+  else if (gph) { const r = gph.getBoundingClientRect(); goPly(Math.round((e.clientX - r.left) / r.width * S.rv.moves.length)); }
+});
+$("moves").addEventListener("click", e => { const m = e.target.closest("[data-ply]"); if (m && reviewing()) goPly(+m.dataset.ply); });
+document.addEventListener("keydown", e => {
+  if (!reviewing() || e.target.closest("input, select, textarea")) return;
+  const k = {ArrowLeft: -1, ArrowRight: 1}[e.key];
+  if (k) { goPly(S.rvPly + k); e.preventDefault(); } else if (e.key === "Home") goPly(0); else if (e.key === "End") goPly(S.rv.moves.length);
+});
 $("btnScreenPos").onclick = readScreenPosition;
 $("btnFen").onclick = loadFen;
 $("btnUndo").onclick = undo;
@@ -866,6 +989,6 @@ else setStatus("Start with “Share screen” and pick the window or tab that sh
 setStep(S.region ? 1 : 1); showTab("why"); renderAll();
 
 /* test hooks (used by test.html only) */
-window.CC = {S, engine, setMyColor, detectBlackBottom, calibrate, scan, classify, squareFeatures, explainLine, reviewFromEvals, tick, newGame,
+window.CC = {S, engine, buildReview, showReview, goPly, saveCurrent, setMyColor, detectBlackBottom, calibrate, scan, classify, squareFeatures, explainLine, reviewFromEvals, tick, newGame,
              endAndReview, calibrateNow, analyseLive, readScreenPosition, setRegion: r => { S.region = r; }};
 })();
