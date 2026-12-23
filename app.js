@@ -840,11 +840,11 @@ function reviewArrows() {
 }
 function showReview() {
   const rv = S.rv; if (!rv) return;
-  const side = (n, s) => s.accuracy == null ? "" : `<div class="acc"><div><b>${n}</b></div>
+  const side = (n, s) => s.accuracy == null ? "" : `<div class="acc"><b>${n}</b>
     <div class="accnum">${s.accuracy.toFixed(0)}<small>%</small></div><div class="chips"><span class="ina">${s.c.inaccuracy} ?!</span><span class="mis">${s.c.mistake} ?</span><span class="blu">${s.c.blunder} ??</span></div></div>`;
   const lab = c => (c === "w" ? "White" : "Black") + (c === S.myColor ? " (you)" : "");
   const n = rv.moves.length, i = S.rvPly;
-  $("review").innerHTML = `<div class="accs">${side(lab("w"), rv.side.w)}${side(lab("b"), rv.side.b)}</div>${evalGraph()}
+  $("review").innerHTML = `<div class="accs mini">${side(lab("w"), rv.side.w)}${side(lab("b"), rv.side.b)}</div>${evalGraph()}
     <div class="rvnav"><button data-go="first" title="Start (Home)">⏮</button><button data-go="prev" title="Previous (←)">◀</button>
       <span class="rvpos">${i ? `Move ${i} / ${n}` : `Start / ${n}`}</span><button data-go="next" title="Next (→)" class="pri">▶</button><button data-go="last" title="End (End)">⏭</button></div>
     <div class="rvjump">${["mistake", "blunder"].some(l => rv.moves.some(m => m.label === l && m.mover === S.myColor)) ? `<button class="ghost" data-go="mine">Next mistake of mine</button>` : ""}<button class="ghost" data-go="any">Next mistake (any side)</button></div>
@@ -871,13 +871,14 @@ function moveCard(i) {
   const fix = (b, c) => theirs(c) ? b.map(([k, x]) => [k, x.replace(/\byour\b/g, "their").replace(/\bYour\b/g, "Their")]) : b;
   const li = b => `<ul>${b.map(([k, x]) => `<li class="${k}">${esc(x)}</li>`).join("")}</ul>`;
   let h = `<article class="card mcard ${m.label}"><header><b class="san">${Math.ceil(i / 2)}${m.mover === "w" ? "." : "…"} ${esc(m.san)}${sym}</b>
-    <span class="tag ${m.label}">${t}</span></header><p class="muted small">${who} (${m.mover === "w" ? "White" : "Black"}) · ${esc(sub)}${m.loss >= 30 ? ` Lost about ${(m.loss / 100).toFixed(1)} pawns.` : ""}</p>
-    <h4>What this move does</h4>${li(fix(played.bullets, m.mover).filter(([k, x]) => !x.startsWith("A quiet")).length ? fix(played.bullets, m.mover).filter(([k, x]) => !x.startsWith("A quiet")) : [["", "A quiet move: no direct threat or capture."]])}`;
+    <span class="tag ${m.label}">${t}</span></header><p class="muted small">${who} (${m.mover === "w" ? "White" : "Black"}) · ${esc(sub)}${m.loss >= 30 && ["inaccuracy", "mistake", "blunder"].includes(m.label) ? ` Lost about ${(m.loss / 100).toFixed(1)} pawns.` : ""}</p>
+    <p class="did"><b>What it does:</b> ${esc((fix(played.bullets, m.mover).filter(([k, x]) => !x.startsWith("A quiet")).map(([k, x]) => x.replace(/\.$/, "")).join("; ") || "A quiet move, no direct threat or capture") + ".")}</p>`;
   const opts = topLines(i - 1);
   if (opts.length) {
     const sideName = m.mover === "w" ? "White" : "Black";
     h += `<h4>${m.mover === S.myColor ? "Your" : "The opponent's"} best options here</h4>` + opts.map((l, k) => {
       const x = explainLine(before, l, opts[0], k), isPlayed = l.pv[0] === rv.ucis[i - 1];
+      x.bullets = x.bullets.filter(([kk, t]) => kk !== "warn" && !/top move\.$/.test(t)).slice(0, 2); x.cont = x.cont.slice(0, 4);
       return `<div class="opt" style="--c:${ARROW_COL[k]}"><div class="opthead"><span class="rank">${k + 1}</span><b>${esc(x.san)}</b>${isPlayed ? `<span class="tag good">played</span>` : ""}
         <span class="score">${esc(fmtScore(l))} <small class="muted">for ${sideName}</small></span></div>${li(fix(x.bullets, m.mover))}
         ${x.cont.length ? `<p class="cont"><span class="muted">Then</span> ${esc(x.cont.join(" "))}</p>` : ""}</div>`;
